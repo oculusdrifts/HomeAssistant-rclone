@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 import json
 import os
 from pathlib import Path
+import time
 
 from homeassistant.components.backup import (
     AddonInfo,
@@ -231,4 +232,34 @@ async def test_agents_listed(
     assert all(
         agent["agent_id"] != f"rclone_backup.{config_entry.entry_id}"
         for agent in response["result"]["agents"]
+    )
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_sweep_leftovers(hass: HomeAssistant, remote_dir: Path) -> None:
+    agent = await get_agent(hass)
+    kept = make_backup(3)
+    archive, metadata = backup_filenames(kept)
+    (remote_dir / archive).write_bytes(b"abc")
+    (remote_dir / metadata).write_text(
+        json.dumps({"version": 1, "archive": archive, "backup": kept.as_dict()})
+    )
+    leftovers = [
+        "Upload_2026-12-01_05.29_11111111.tar",
+        "Delete_2026-12-01_05.29_22222222.metadata.json",
+        "Upload_2026-12-01_05.29_33333333.tar.0a1b2c3d.partial",
+    ]
+    others = ["notes.tar", "photo.jpg", "Upload_2026-12-01_05.29_44444444.tar.bak"]
+    for name in leftovers + others:
+        (remote_dir / name).write_bytes(b"x")
+    two_days_ago = time.time() - 2 * 86400
+    for path in remote_dir.iterdir():
+        os.utime(path, (two_days_ago, two_days_ago))
+    # An upload that's still going: no metadata yet, but recent.
+    (remote_dir / "Running_2026-12-04_05.29_55555555.tar").write_bytes(b"x")
+
+    assert await agent.async_list_backups() == [kept]
+
+    assert sorted(path.name for path in remote_dir.iterdir()) == sorted(
+        [archive, metadata, *others, "Running_2026-12-04_05.29_55555555.tar"]
     )

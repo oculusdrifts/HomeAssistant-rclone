@@ -2,8 +2,10 @@
 
 from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass
+from datetime import timedelta
 import json
 import logging
+import re
 from time import monotonic
 from typing import Any, override
 
@@ -16,6 +18,7 @@ from homeassistant.components.backup import (
     suggested_filename,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.util import dt as dt_util
 
 from . import RcloneConfigEntry
 from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN
@@ -26,6 +29,23 @@ _LOGGER = logging.getLogger(__name__)
 CACHE_TTL = 300
 METADATA_SUFFIX = ".metadata.json"
 METADATA_VERSION = 1
+
+# Files left behind by an interrupted upload or delete are removed once they
+# are this old. Nothing that young can be swept, so an upload in progress is
+# never touched.
+ORPHAN_AGE = timedelta(days=1)
+SWEEP_INTERVAL = 6 * 3600
+
+# Home Assistant names backups "<name>_<YYYY-MM-DD>_<HH.MM>_<SSffffff>.tar".
+# Only files named like that are ever swept, so anything else kept in the
+# folder is safe.
+_BASE = r".+_\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}_\d{8}"
+_ARCHIVE = re.compile(rf"{_BASE}\.tar")
+_METADATA = re.compile(rf"{_BASE}{re.escape(METADATA_SUFFIX)}")
+# rclone's temporary name on backends that upload to a partial file first.
+_PARTIAL = re.compile(
+    rf"{_BASE}(?:\.tar|{re.escape(METADATA_SUFFIX)})\.[0-9a-f]{{8}}\.partial"
+)
 
 
 async def async_get_backup_agents(
@@ -85,6 +105,7 @@ class RcloneBackupAgent(BackupAgent):
         self.unique_id = entry.entry_id
         self._cache: dict[str, StoredBackup] = {}
         self._cache_expires = 0.0
+        self._next_sweep = 0.0
 
     @override
     async def async_upload_backup(
@@ -195,7 +216,31 @@ class RcloneBackupAgent(BackupAgent):
 
         self._cache = backups
         self._cache_expires = monotonic() + CACHE_TTL
+
+        if monotonic() >= self._next_sweep:
+            self._next_sweep = monotonic() + SWEEP_INTERVAL
+            await self._sweep(files)
         return backups
+
+    async def _sweep(self, files: list[dict[str, Any]]) -> None:
+        """Delete old files from uploads or deletes that didn't finish."""
+        names = {file["Name"] for file in files}
+        cutoff = dt_util.utcnow() - ORPHAN_AGE
+        for file in files:
+            name = file["Name"]
+            if _ARCHIVE.fullmatch(name):
+                orphan = name.removesuffix(".tar") + METADATA_SUFFIX not in names
+            elif _METADATA.fullmatch(name):
+                orphan = name.removesuffix(METADATA_SUFFIX) + ".tar" not in names
+            else:
+                orphan = _PARTIAL.fullmatch(name) is not None
+            if not orphan:
+                continue
+            modified = dt_util.parse_datetime(file.get("ModTime") or "")
+            if modified is None or modified > cutoff:
+                continue
+            _LOGGER.info("Removing %s, left over from an unfinished upload", name)
+            await self._delete_quietly(name)
 
     async def _delete_if_present(self, name: str) -> None:
         try:
@@ -208,4 +253,4 @@ class RcloneBackupAgent(BackupAgent):
         try:
             await self._delete_if_present(name)
         except RcloneError as err:
-            _LOGGER.warning("Could not remove partial upload %s: %s", name, err.reason)
+            _LOGGER.warning("Could not remove %s: %s", name, err.reason)

@@ -120,11 +120,13 @@ class Rclone:
     async def list_files(self) -> list[dict[str, Any]]:
         """List the files in the backup folder as rclone lsjson reports them."""
         try:
+            # The server's time saves a request per file on S3, which keeps
+            # the upload time in metadata. It's all the sweep needs.
             output = await self._run(
                 "lsjson",
                 "--files-only",
-                "--no-modtime",
                 "--no-mimetype",
+                "--use-server-modtime",
                 self.remote_path(),
             )
         except RcloneError as err:
