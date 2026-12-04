@@ -406,7 +406,7 @@ async def test_options_checked_through_the_loaded_entry(
 async def test_reconfigure_refused_during_transfer(
     hass: HomeAssistant, setup_entry: MockConfigEntry, tmp_path: Path
 ) -> None:
-    setup_entry.runtime_data.active_transfers = 1
+    setup_entry.runtime_data.active_operations = 1
     result = await start_reconfigure(hass, setup_entry)
 
     result = await hass.config_entries.flow.async_configure(
@@ -416,7 +416,7 @@ async def test_reconfigure_refused_during_transfer(
 
     assert result["errors"] == {"base": "transfer_in_progress"}
 
-    setup_entry.runtime_data.active_transfers = 0
+    setup_entry.runtime_data.active_operations = 0
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
         form("", "", str(tmp_path / "x"), setup_entry.data[CONF_RCLONE_PATH]),
@@ -428,7 +428,7 @@ async def test_reconfigure_refused_during_transfer(
 async def test_reauth_refused_during_transfer(
     hass: HomeAssistant, setup_entry: MockConfigEntry
 ) -> None:
-    setup_entry.runtime_data.active_transfers = 1
+    setup_entry.runtime_data.active_operations = 1
     result = await setup_entry.start_reauth_flow(hass)
 
     result = await hass.config_entries.flow.async_configure(
@@ -437,7 +437,7 @@ async def test_reauth_refused_during_transfer(
 
     assert result["errors"] == {"base": "transfer_in_progress"}
 
-    setup_entry.runtime_data.active_transfers = 0
+    setup_entry.runtime_data.active_operations = 0
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_RCLONE_CONFIG: LOCAL_CONFIG}
     )
@@ -457,3 +457,68 @@ async def test_reauth_refused_during_transfer(
 async def test_read_location_path(path: str, expected: str) -> None:
     _, _, folder, _ = read_location({CONF_PATH: path})
     assert folder == expected
+
+
+async def test_options_refused_during_transfer(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    # Saving the options reloads the location under the backup.
+    setup_entry.runtime_data.active_operations = 1
+    result = await configure_options(
+        hass, setup_entry, {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 5}
+    )
+
+    assert result["errors"] == {"base": "transfer_in_progress"}
+    assert setup_entry.options == {}
+
+    setup_entry.runtime_data.active_operations = 0
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 5}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_backup_started_during_the_check(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, tmp_path: Path
+) -> None:
+    # The remote check takes a while, and a backup can start meanwhile.
+    rclone = setup_entry.runtime_data
+
+    async def check_remote(*args: Any) -> str:
+        rclone.active_operations = 1
+        return LOCAL_CONFIG
+
+    async def check_flags(*args: Any) -> str:
+        rclone.active_operations = 1
+        return ""
+
+    with patch(
+        "custom_components.rclone_backup.config_flow.async_check_remote",
+        side_effect=check_remote,
+    ):
+        result = await setup_entry.start_reauth_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_RCLONE_CONFIG: LOCAL_CONFIG}
+        )
+        assert result["errors"] == {"base": "transfer_in_progress"}
+
+        rclone.active_operations = 0
+        result = await start_reconfigure(hass, setup_entry)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            form("", "", str(tmp_path / "x"), setup_entry.data[CONF_RCLONE_PATH]),
+        )
+        assert result["errors"] == {"base": "transfer_in_progress"}
+
+    rclone.active_operations = 0
+    with patch(
+        "custom_components.rclone_backup.config_flow.RcloneOptionsFlow._async_check_flags",
+        side_effect=check_flags,
+    ):
+        result = await configure_options(
+            hass, setup_entry, {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 5}
+        )
+    assert result["errors"] == {"base": "transfer_in_progress"}
+    assert setup_entry.options == {}
+    assert setup_entry.state is ConfigEntryState.LOADED

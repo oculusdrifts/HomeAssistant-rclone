@@ -2,11 +2,12 @@
 
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import aclosing
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import re
+import secrets
 from time import monotonic
 from typing import Any, override
 
@@ -38,9 +39,10 @@ ORPHAN_AGE = timedelta(days=1)
 SWEEP_INTERVAL = 6 * 3600
 
 # Home Assistant names backups "<name>_<YYYY-MM-DD>_<HH.MM>_<SSffffff>.tar".
-# Only metadata and partial files named like that are ever swept. An archive
-# without metadata is left alone: it may be a copy put there by hand.
-_BASE = r".+_\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}_\d{8}"
+# A copy uploaded while that name was taken gets ".<8 hex digits>" before
+# ".tar". Only metadata and partial files named like that are ever swept. An
+# archive without metadata is left alone: it may be a copy put there by hand.
+_BASE = r".+_\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}_\d{8}(?:\.[0-9a-f]{8})?"
 _METADATA = re.compile(rf"{_BASE}{re.escape(METADATA_SUFFIX)}")
 # rclone's temporary name on backends that upload to a partial file first.
 _PARTIAL = re.compile(
@@ -83,6 +85,25 @@ def backup_filenames(backup: AgentBackup) -> tuple[str, str]:
     return f"{base}.tar", f"{base}{METADATA_SUFFIX}"
 
 
+def free_filenames(backup: AgentBackup, taken: set[str] | None) -> tuple[str, str]:
+    """Return archive and metadata names for a backup that aren't in use.
+
+    `taken` is the names in the folder, or None if it couldn't be listed.
+    An upload never goes to a file that's already there: SFTP writes over a
+    file in place and pCloud deletes it when an upload fails, so a failed
+    attempt would take the copy already there with it.
+    """
+    archive, metadata = backup_filenames(backup)
+    if taken is not None and archive not in taken and metadata not in taken:
+        return archive, metadata
+    base = archive.removesuffix(".tar")
+    while True:
+        attempt = f"{base}.{secrets.token_hex(4)}"
+        archive, metadata = f"{attempt}.tar", f"{attempt}{METADATA_SUFFIX}"
+        if taken is None or (archive not in taken and metadata not in taken):
+            return archive, metadata
+
+
 @dataclass(frozen=True, slots=True)
 class StoredBackup:
     """A backup on the remote and the files it's made of."""
@@ -90,6 +111,9 @@ class StoredBackup:
     backup: AgentBackup
     archive: str
     metadata: str
+    # Files of older complete copies of the same backup, which a delete
+    # removes too: a replaced copy whose files couldn't be deleted.
+    others: tuple[str, ...] = ()
 
 
 def stored_backups(
@@ -100,10 +124,12 @@ def stored_backups(
     A document only counts if it names an archive that has a metadata file
     of the same name next to it and the size the backup should have.
     Anything else (a damaged or hand-edited file) is skipped, so it can't
-    point a restore or a delete at another file, or break the list.
+    point a restore or a delete at another file, or break the list. Where
+    more than one complete copy of a backup is left, the newest is used.
     """
     sizes = {file["Name"]: file.get("Size", -1) for file in files}
-    found: dict[str, StoredBackup] = {}
+    times = {file["Name"]: file.get("ModTime") or "" for file in files}
+    copies: dict[str, list[StoredBackup]] = {}
     claimed: dict[str, int] = {}
     for raw in documents:
         try:
@@ -136,12 +162,28 @@ def stored_backups(
             )
             continue
         claimed[archive] = claimed.get(archive, 0) + 1
-        found[backup.backup_id] = StoredBackup(backup, archive, metadata)
-    return {
-        backup_id: stored
-        for backup_id, stored in found.items()
-        if claimed[stored.archive] == 1
-    }
+        copies.setdefault(backup.backup_id, []).append(
+            StoredBackup(backup, archive, metadata)
+        )
+
+    def age(stored: StoredBackup) -> tuple[datetime, str]:
+        when = dt_util.parse_datetime(times[stored.metadata])
+        return when or datetime.min.replace(tzinfo=UTC), stored.metadata
+
+    found: dict[str, StoredBackup] = {}
+    for backup_id, candidates in copies.items():
+        usable = sorted(
+            (stored for stored in candidates if claimed[stored.archive] == 1),
+            key=age,
+            reverse=True,
+        )
+        if usable:
+            newest, *older = usable
+            others = tuple(
+                name for old in older for name in (old.archive, old.metadata)
+            )
+            found[backup_id] = replace(newest, others=others)
+    return found
 
 
 class RcloneBackupAgent(BackupAgent):
@@ -158,6 +200,7 @@ class RcloneBackupAgent(BackupAgent):
         self.name = entry.title
         self.unique_id = entry.entry_id
         self._cache: dict[str, StoredBackup] = {}
+        self._cache_names: set[str] = set()
         self._cache_expires = 0.0
         # Bumped whenever the folder changes, so a listing that started
         # before the change doesn't get cached.
@@ -174,16 +217,39 @@ class RcloneBackupAgent(BackupAgent):
         **kwargs: Any,
     ) -> None:
         """Upload a backup and its metadata."""
-        archive, metadata = backup_filenames(backup)
+        with self._rclone.in_use():
+            await self._upload(open_stream, backup, on_progress)
+
+    async def _upload(
+        self,
+        open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]],
+        backup: AgentBackup,
+        on_progress: OnProgressCallback,
+    ) -> None:
+        current: StoredBackup | None = None
+        taken: set[str] | None = None
+        try:
+            taken, backups = await self._folder()
+            current = backups.get(backup.backup_id)
+        except BackupAgentError:
+            # free_filenames picks names nothing else can have.
+            pass
+        if (
+            current is not None
+            and current.backup.size == backup.size
+            and current.backup.protected == backup.protected
+        ):
+            # The same backup sent again: the copy here is just as good.
+            _LOGGER.debug("Keeping %s, already a copy of this backup", current.archive)
+            return
+
+        archive, metadata = free_filenames(backup, taken)
         document = {
             "version": METADATA_VERSION,
             "archive": archive,
             "backup": backup.as_dict(),
         }
-        # A copy already here (the same backup sent again) keeps its archive
-        # if this attempt fails. Most backends replace a file only once the
-        # new one is complete.
-        replacing = await self._has_backup(backup.backup_id)
+        uploaded = False
         try:
             await self._rclone.upload(
                 archive,
@@ -191,27 +257,29 @@ class RcloneBackupAgent(BackupAgent):
                 backup.size,
                 lambda sent: on_progress(bytes_uploaded=sent),
             )
+            uploaded = True
             # The metadata goes up last, so an archive that didn't finish
             # uploading never shows up as a backup.
             await self._rclone.write_file(metadata, json.dumps(document).encode())
-        except RcloneError as err:
-            if not replacing:
-                await self._delete_quietly(archive)
-            raise self._agent_error("upload", err) from err
-        except Exception:
+        except Exception as err:
+            # Both names were free, so only this attempt's files go.
+            await self._delete_quietly(archive)
+            if uploaded:
+                await self._delete_quietly(metadata)
+            if isinstance(err, RcloneError):
+                raise self._agent_error("upload", err) from err
             # The backup stream itself failed part way through.
-            if not replacing:
-                await self._delete_quietly(archive)
             raise
         finally:
             self._invalidate()
 
-    async def _has_backup(self, backup_id: str) -> bool:
-        try:
-            return backup_id in await self._list()
-        except BackupAgentError:
-            # Can't tell, so assume there's a copy worth keeping.
-            return True
+        if current is not None:
+            # The new copy is complete, so the one it replaces can go. If
+            # that fails, the listing shows the newest and a delete removes
+            # both.
+            for name in (current.archive, current.metadata, *current.others):
+                await self._delete_quietly(name)
+            self._invalidate()
 
     @override
     async def async_download_backup(
@@ -224,10 +292,11 @@ class RcloneBackupAgent(BackupAgent):
     async def _download(self, stored: StoredBackup) -> AsyncIterator[bytes]:
         received = 0
         try:
-            async with aclosing(self._rclone.download(stored.archive)) as chunks:
-                async for chunk in chunks:
-                    received += len(chunk)
-                    yield chunk
+            with self._rclone.in_use():
+                async with aclosing(self._rclone.download(stored.archive)) as chunks:
+                    async for chunk in chunks:
+                        received += len(chunk)
+                        yield chunk
         except RcloneError as err:
             raise self._agent_error("download", err) from err
         # rclone only reports what the remote sent. A shortened archive
@@ -241,17 +310,19 @@ class RcloneBackupAgent(BackupAgent):
     @override
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
         """Delete a backup."""
-        stored = await self._find(backup_id)
-        try:
-            # Archive first. If removing the metadata then fails, the backup
-            # stays listed and Home Assistant's retention tries again later,
-            # instead of leaving an unlisted archive using space.
-            await self._delete_if_present(stored.archive)
-            await self._delete_if_present(stored.metadata)
-        except RcloneError as err:
-            raise self._agent_error("delete", err) from err
-        finally:
-            self._invalidate()
+        with self._rclone.in_use():
+            stored = await self._find(backup_id)
+            try:
+                # Archive first. If removing the metadata then fails, the
+                # backup stays listed and Home Assistant's retention tries
+                # again later, instead of leaving an unlisted archive using
+                # space.
+                for name in (stored.archive, stored.metadata, *stored.others):
+                    await self._delete_if_present(name)
+            except RcloneError as err:
+                raise self._agent_error("delete", err) from err
+            finally:
+                self._invalidate()
 
     @override
     async def async_list_backups(self, **kwargs: Any) -> list[AgentBackup]:
@@ -269,8 +340,12 @@ class RcloneBackupAgent(BackupAgent):
         raise BackupNotFound(f"Backup {backup_id} not found")
 
     async def _list(self) -> dict[str, StoredBackup]:
+        return (await self._folder())[1]
+
+    async def _folder(self) -> tuple[set[str], dict[str, StoredBackup]]:
+        """Return the names of the files in the folder and the backups."""
         if monotonic() < self._cache_expires:
-            return self._cache
+            return self._cache_names, self._cache
 
         generation = self._generation
         try:
@@ -279,9 +354,10 @@ class RcloneBackupAgent(BackupAgent):
         except RcloneError as err:
             raise self._agent_error("list", err) from err
 
+        names = {file["Name"] for file in files}
         backups = stored_backups(files, documents)
         if generation == self._generation:
-            self._cache = backups
+            self._cache_names, self._cache = names, backups
             self._cache_expires = monotonic() + CACHE_TTL
 
         # Not while an upload runs: it may be about to replace something
@@ -289,7 +365,7 @@ class RcloneBackupAgent(BackupAgent):
         if monotonic() >= self._next_sweep and not self._rclone.active_transfers:
             self._next_sweep = monotonic() + SWEEP_INTERVAL
             await self._sweep(files)
-        return backups
+        return names, backups
 
     def _invalidate(self) -> None:
         self._generation += 1

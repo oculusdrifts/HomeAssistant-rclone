@@ -497,3 +497,41 @@ async def test_read_files_error_without_output(tmp_path: Path) -> None:
 
     with pytest.raises(RcloneError, match="timeout"):
         await rclone.read_files("*.metadata.json")
+
+
+async def test_upload_stream_failing_after_its_last_byte(
+    rclone_binary: str, tmp_path: Path
+) -> None:
+    # rclone could finish the file with what it has, but the stream that
+    # produced it failed.
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+    await rclone.mkdir()
+    data = os.urandom(300_000)
+
+    async def fails_at_the_end() -> AsyncIterator[bytes]:
+        async for chunk in chunked(data):
+            yield chunk
+        raise RuntimeError("stream broke")
+
+    with pytest.raises(RuntimeError, match="stream broke"):
+        await rclone.upload("backup.tar", fails_at_the_end(), len(data))
+    assert incomplete(tmp_path / "remote" / "backup.tar", len(data))
+
+
+async def test_upload_longer_than_its_size_fails(
+    rclone_binary: str, tmp_path: Path
+) -> None:
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+    await rclone.mkdir()
+    data = os.urandom(300_000)
+
+    with pytest.raises(RcloneError, match="over 299999 bytes"):
+        await rclone.upload("backup.tar", chunked(data), len(data) - 1)
+    assert incomplete(tmp_path / "remote" / "backup.tar", len(data) - 1)
+
+
+def incomplete(path: Path, size: int) -> bool:
+    """Return True if rclone didn't get all of a file's bytes."""
+    # rclone writes in place on the local backend, so a stopped upload can
+    # leave a shorter file. Cleaning it up is the backup agent's job.
+    return not path.exists() or path.stat().st_size < size

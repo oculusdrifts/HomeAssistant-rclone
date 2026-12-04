@@ -17,7 +17,7 @@
       "rclone_unavailable": "rclone isn't available: {error}",
       "remote_not_found": "That remote isn't in the config.",
       "remote_required": "The config has more than one remote. Enter the one to use.",
-      "transfer_in_progress": "A backup is being uploaded to or downloaded from this location. Try again once it has finished."
+      "transfer_in_progress": "A backup is being uploaded to, downloaded from or deleted at this location. Try again once it has finished."
     },
     "step": {
       "filen": {
@@ -263,7 +263,8 @@
       "flag_needs_value": "{flag} needs a value.",
       "flag_not_allowed": "{flag} can't be set here. The README lists the flags that can.",
       "invalid_flags": "The flags couldn't be read: {flag}",
-      "rclone_unavailable": "rclone isn't available: {error}"
+      "rclone_unavailable": "rclone isn't available: {error}",
+      "transfer_in_progress": "A backup is being uploaded to, downloaded from or deleted at this location. Try again once it has finished."
     },
     "step": {
       "init": {

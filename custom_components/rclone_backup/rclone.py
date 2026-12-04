@@ -6,7 +6,7 @@ against rclone's local backend.
 
 import asyncio
 from asyncio.subprocess import DEVNULL, PIPE, Process
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 import configparser
 import contextlib
 from datetime import UTC, datetime
@@ -222,6 +222,9 @@ class Rclone:
         self._lock = asyncio.Lock()
         # Uploads and downloads running now.
         self.active_transfers = 0
+        # Backup agent operations running now, from first call to last: an
+        # upload includes its metadata and any cleanup after it.
+        self.active_operations = 0
         # When and how rclone last failed, for diagnostics. Missing files
         # aren't counted; callers expect those.
         self.last_error: tuple[float, RcloneError] | None = None
@@ -245,6 +248,15 @@ class Rclone:
         other._lock = self._lock
         other._config_text = self._config_text
         return other
+
+    @contextlib.contextmanager
+    def in_use(self) -> Iterator[None]:
+        """Count a backup operation that the location mustn't change under."""
+        self.active_operations += 1
+        try:
+            yield
+        finally:
+            self.active_operations -= 1
 
     @property
     def config_text(self) -> str | None:
@@ -386,11 +398,28 @@ class Rclone:
         )
         assert proc.stdin is not None
         assert proc.stderr is not None
+        stdin = proc.stdin
         stderr = asyncio.ensure_future(proc.stderr.read())
         source = aiter(chunks)
         sent = 0
+
+        async def send(chunk: bytes) -> None:
+            nonlocal sent
+            stdin.write(chunk)
+            async with self._progress_within("rcat"):
+                await stdin.drain()
+            sent += len(chunk)
+            if on_progress is not None:
+                on_progress(sent)
+
         try:
             try:
+                # rclone can finish the file as soon as it has `size` bytes,
+                # so the last chunk waits until the stream has ended cleanly.
+                # A stream that fails after its last byte, or has more to give,
+                # must not leave a file behind that passes as the backup.
+                received = 0
+                held: bytes | None = None
                 while True:
                     # The backup stream can stall too, and nothing upstream
                     # gives up on it.
@@ -398,15 +427,25 @@ class Rclone:
                         chunk = await anext(source, None)
                     if chunk is None:
                         break
-                    proc.stdin.write(chunk)
-                    async with self._progress_within("rcat"):
-                        await proc.stdin.drain()
-                    sent += len(chunk)
-                    if on_progress is not None:
-                        on_progress(sent)
-                proc.stdin.close()
+                    received += len(chunk)
+                    if received > size:
+                        raise self._failed(
+                            RcloneError("rcat", None, f"backup is over {size} bytes")
+                        )
+                    if held is not None:
+                        await send(held)
+                    held = chunk
+                if received != size:
+                    raise self._failed(
+                        RcloneError(
+                            "rcat", None, f"got {received} bytes, expected {size}"
+                        )
+                    )
+                if held is not None:
+                    await send(held)
+                stdin.close()
                 async with self._progress_within("rcat"):
-                    await proc.stdin.wait_closed()
+                    await stdin.wait_closed()
             except BrokenPipeError, ConnectionResetError:
                 # rclone stopped reading. Its exit status says why.
                 pass

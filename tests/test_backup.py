@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from homeassistant.components.backup import (
@@ -36,10 +37,12 @@ from custom_components.rclone_backup.const import (
 )
 from custom_components.rclone_backup.rclone import RcloneError
 
-from .conftest import WebDav
+from .conftest import WebDav, _obscure
 
 
-def make_backup(size: int, name: str = "Automatic backup 2026.12.0") -> AgentBackup:
+def make_backup(
+    size: int, name: str = "Automatic backup 2026.12.0", *, protected: bool = True
+) -> AgentBackup:
     return AgentBackup(
         addons=[AddonInfo(name="Test", slug="test", version="1.0.0")],
         backup_id="abc123",
@@ -50,7 +53,7 @@ def make_backup(size: int, name: str = "Automatic backup 2026.12.0") -> AgentBac
         homeassistant_included=True,
         homeassistant_version="2026.12.0",
         name=name,
-        protected=True,
+        protected=protected,
         size=size,
     )
 
@@ -260,6 +263,9 @@ async def test_sweep_leftovers(hass: HomeAssistant, remote_dir: Path) -> None:
     leftovers = [
         "Delete_2026-12-01_05.29_22222222.metadata.json",
         "Upload_2026-12-01_05.29_33333333.tar.0a1b2c3d.partial",
+        # From a copy uploaded while the usual name was taken.
+        "Delete_2026-12-01_05.29_22222222.4e5f6a7b.metadata.json",
+        "Upload_2026-12-01_05.29_33333333.4e5f6a7b.tar.0a1b2c3d.partial",
     ]
     # An archive without metadata may have been copied in by hand.
     others = [
@@ -267,6 +273,7 @@ async def test_sweep_leftovers(hass: HomeAssistant, remote_dir: Path) -> None:
         "photo.jpg",
         "Upload_2026-12-01_05.29_44444444.tar.bak",
         "Upload_2026-12-01_05.29_11111111.tar",
+        "Upload_2026-12-01_05.29_11111111.4e5f6a7b.tar",
     ]
     for name in leftovers + others:
         (remote_dir / name).write_bytes(b"x")
@@ -379,7 +386,7 @@ async def test_failed_reupload_keeps_the_copy(
     with pytest.raises(RuntimeError):
         await agent.async_upload_backup(
             open_stream=stream_of(data, fail_after=20_000),
-            backup=backup,
+            backup=make_backup(len(data), protected=False),
             on_progress=lambda **_: None,
         )
 
@@ -460,6 +467,7 @@ async def test_download_closed_early(hass: HomeAssistant) -> None:
     await stream.aclose()
 
     assert agent._rclone.active_transfers == 0
+    assert agent._rclone.active_operations == 0
 
 
 async def test_agents_listener_removed(hass: HomeAssistant) -> None:
@@ -484,7 +492,8 @@ def rclone_fails(command: str, message: str):
 async def test_upload_error_when_listing_fails(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The folder can't be listed, so a copy may be there: nothing is deleted.
+    # The folder can't be listed, so a copy may be there. The upload goes to a
+    # name nothing else has, and only that is cleaned up.
     agent = await get_agent(hass)
     rclone = agent._rclone
     deleted: list[str] = []
@@ -504,7 +513,10 @@ async def test_upload_error_when_listing_fails(
             backup=make_backup(3),
             on_progress=lambda **_: None,
         )
-    assert deleted == []
+    archive, _ = backup_filenames(make_backup(3))
+    base = re.escape(archive.removesuffix(".tar"))
+    assert len(deleted) == 1
+    assert re.fullmatch(rf"{base}\.[0-9a-f]{{8}}\.tar", deleted[0])
 
 
 @pytest.mark.usefixtures("setup_entry")
@@ -561,3 +573,250 @@ async def test_delete_error(
 
     with pytest.raises(BackupAgentError, match="Failed to delete backups"):
         await agent.async_delete_backup(backup.backup_id)
+
+
+async def setup_sftp_entry(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> RcloneBackupAgent:
+    address, _ = sftp_server
+    host, port = address.split(":")
+    password = await _obscure(rclone_binary, "right")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="sftp:Backups",
+        data={
+            CONF_RCLONE_CONFIG: (
+                f"[sftp]\ntype = sftp\nhost = {host}\nport = {port}\n"
+                f"user = u\npass = {password}\n"
+            ),
+            CONF_REMOTE: "sftp",
+            CONF_PATH: "Backups",
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return await get_agent(hass)
+
+
+async def test_failed_reupload_keeps_the_copy_on_sftp(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    # SFTP writes over a file in place, so the good copy's name must not be
+    # where a second attempt goes.
+    agent = await setup_sftp_entry(hass, sftp_server, rclone_binary)
+    # Over rclone's 100 KiB streaming cutoff, so it writes as it reads.
+    data = os.urandom(300_000)
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+
+    # The same backup again, unencrypted this time, so it isn't a copy of
+    # what's there.
+    with pytest.raises(RuntimeError):
+        await agent.async_upload_backup(
+            open_stream=stream_of(data, fail_after=200_000),
+            backup=make_backup(len(data), protected=False),
+            on_progress=lambda **_: None,
+        )
+
+    assert await agent.async_list_backups() == [backup]
+    archive, metadata = backup_filenames(backup)
+    folder = sftp_server[1] / "Backups"
+    assert (folder / archive).read_bytes() == data
+    assert sorted(path.name for path in folder.iterdir()) == sorted([archive, metadata])
+
+
+async def test_reupload_replaces_the_copy_on_sftp(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    agent = await setup_sftp_entry(hass, sftp_server, rclone_binary)
+    data = os.urandom(300_000)
+    await agent.async_upload_backup(
+        open_stream=stream_of(data),
+        backup=make_backup(len(data)),
+        on_progress=lambda **_: None,
+    )
+
+    again = make_backup(len(data), protected=False)
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=again, on_progress=lambda **_: None
+    )
+
+    assert await agent.async_list_backups() == [again]
+    archive, _ = backup_filenames(again)
+    base = re.escape(archive.removesuffix(".tar"))
+    names = sorted(path.name for path in (sftp_server[1] / "Backups").iterdir())
+    assert len(names) == 2
+    for name in names:
+        assert re.fullmatch(rf"{base}\.[0-9a-f]{{8}}\.(?:tar|metadata\.json)", name)
+    stream = await agent.async_download_backup(again.backup_id)
+    assert b"".join([chunk async for chunk in stream]) == data
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_same_backup_again_is_kept(hass: HomeAssistant, remote_dir: Path) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    before = sorted(path.name for path in remote_dir.iterdir())
+
+    async def not_opened() -> AsyncIterator[bytes]:
+        raise AssertionError("the backup was read again")
+
+    await agent.async_upload_backup(
+        open_stream=not_opened, backup=backup, on_progress=lambda **_: None
+    )
+
+    assert sorted(path.name for path in remote_dir.iterdir()) == before
+    assert await agent.async_list_backups() == [backup]
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_upload_leaves_a_file_with_its_name_alone(
+    hass: HomeAssistant, remote_dir: Path
+) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    archive, _ = backup_filenames(backup)
+    remote_dir.mkdir(exist_ok=True)
+    (remote_dir / archive).write_bytes(b"put here by hand")
+
+    with pytest.raises(RuntimeError):
+        await agent.async_upload_backup(
+            open_stream=stream_of(data, fail_after=20_000),
+            backup=backup,
+            on_progress=lambda **_: None,
+        )
+    assert (remote_dir / archive).read_bytes() == b"put here by hand"
+
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    assert await agent.async_list_backups() == [backup]
+    assert (remote_dir / archive).read_bytes() == b"put here by hand"
+
+
+async def test_stored_backups_prefers_the_newest_copy() -> None:
+    # A replaced copy whose files couldn't be deleted: both are complete.
+    backup = make_backup(3)
+    files = [
+        {"Name": "a.tar", "Size": 3, "ModTime": "2026-12-01T05:00:00Z"},
+        {"Name": "a.metadata.json", "Size": 100, "ModTime": "2026-12-01T05:00:00Z"},
+        {"Name": "a.0a1b2c3d.tar", "Size": 3, "ModTime": "2026-12-02T05:00:00Z"},
+        {
+            "Name": "a.0a1b2c3d.metadata.json",
+            "Size": 100,
+            "ModTime": "2026-12-02T05:00:00Z",
+        },
+    ]
+    documents = [document(backup, "a.0a1b2c3d.tar"), document(backup, "a.tar")]
+
+    found = stored_backups(files, documents)
+
+    assert found["abc123"].archive == "a.0a1b2c3d.tar"
+    assert found["abc123"].others == ("a.tar", "a.metadata.json")
+    assert stored_backups(files, documents[::-1]) == found
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_delete_removes_every_copy(
+    hass: HomeAssistant, remote_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    await agent.async_upload_backup(
+        open_stream=stream_of(data),
+        backup=make_backup(len(data)),
+        on_progress=lambda **_: None,
+    )
+    yesterday = time.time() - 86400
+    for path in remote_dir.iterdir():
+        os.utime(path, (yesterday, yesterday))
+
+    # Replaced, but the old copy can't be deleted.
+    monkeypatch.setattr(
+        agent._rclone, "delete_file", rclone_fails("deletefile", "permission denied")
+    )
+    again = make_backup(len(data), protected=False)
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=again, on_progress=lambda **_: None
+    )
+    monkeypatch.undo()
+    assert len(list(remote_dir.iterdir())) == 4
+    assert await agent.async_list_backups() == [again]
+
+    await agent.async_delete_backup(again.backup_id)
+
+    assert list(remote_dir.iterdir()) == []
+    assert await agent.async_list_backups() == []
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_location_busy_for_the_whole_operation(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    rclone = agent._rclone
+    seen: list[tuple[str, int, int]] = []
+    write_file, delete_file = rclone.write_file, rclone.delete_file
+
+    async def watch_write(name: str, data: bytes) -> None:
+        seen.append(("metadata", rclone.active_operations, rclone.active_transfers))
+        await write_file(name, data)
+
+    async def watch_delete(name: str) -> None:
+        seen.append(("delete", rclone.active_operations, rclone.active_transfers))
+        await delete_file(name)
+
+    monkeypatch.setattr(rclone, "write_file", watch_write)
+    monkeypatch.setattr(rclone, "delete_file", watch_delete)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    stream = await agent.async_download_backup(backup.backup_id)
+    assert await anext(stream)
+    seen.append(("download", rclone.active_operations, rclone.active_transfers))
+    await stream.aclose()
+    await agent.async_delete_backup(backup.backup_id)
+
+    assert seen == [
+        ("metadata", 1, 0),
+        ("download", 1, 1),
+        ("delete", 1, 0),
+        ("delete", 1, 0),
+    ]
+    assert rclone.active_operations == 0
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_metadata_failure_removes_the_attempt(
+    hass: HomeAssistant, remote_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    before = sorted(path.name for path in remote_dir.iterdir())
+    monkeypatch.setattr(agent._rclone, "write_file", rclone_fails("rcat", "disk full"))
+
+    with pytest.raises(BackupAgentError, match="disk full"):
+        await agent.async_upload_backup(
+            open_stream=stream_of(data),
+            backup=make_backup(len(data), protected=False),
+            on_progress=lambda **_: None,
+        )
+
+    assert sorted(path.name for path in remote_dir.iterdir()) == before
+    assert await agent.async_list_backups() == [backup]

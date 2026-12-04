@@ -391,7 +391,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             text = user_input[CONF_RCLONE_CONFIG].strip() + "\n"
             remote, errors = choose_remote(text, remote)
-            if not errors and transferring(entry):
+            if not errors and location_busy(entry):
                 errors["base"] = "transfer_in_progress"
             if not errors:
                 result = await async_check_remote(
@@ -404,6 +404,9 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
+                elif location_busy(entry):
+                    # A backup started while the remote was being checked.
+                    errors["base"] = "transfer_in_progress"
                 else:
                     return self.async_update_reload_and_abort(
                         entry, data_updates={CONF_RCLONE_CONFIG: result}
@@ -434,7 +437,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                 if other.entry_id != entry.entry_id
             ):
                 errors["base"] = "already_configured"
-            if not errors and transferring(entry):
+            if not errors and location_busy(entry):
                 errors["base"] = "transfer_in_progress"
             if not errors:
                 result = await async_check_remote(
@@ -447,6 +450,8 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
+                elif location_busy(entry):
+                    errors["base"] = "transfer_in_progress"
                 else:
                     return self.async_update_reload_and_abort(
                         entry,
@@ -508,16 +513,22 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
 
         if user_input is not None:
             text = user_input.get(CONF_EXTRA_FLAGS, "").strip()
+            flags: list[str] | None = None
             try:
                 flags = parse_flags(text)
             except FlagError as err:
                 errors[CONF_EXTRA_FLAGS] = err.key
                 placeholders["flag"] = err.flag
-            else:
+            # Saving reloads the location.
+            if flags is not None and location_busy(self.config_entry):
+                errors["base"] = "transfer_in_progress"
+            if flags is not None and not errors:
                 # rclone checks the values, such as a --bwlimit it can't parse.
                 result = await self._async_check_flags(flags)
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
+                elif location_busy(self.config_entry):
+                    errors["base"] = "transfer_in_progress"
                 else:
                     return self.async_create_entry(
                         data={
@@ -559,9 +570,10 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
         return ""
 
 
-def transferring(entry: ConfigEntry) -> bool:
-    """Return True if the location is uploading or downloading a backup."""
-    # Its config is about to be replaced, and a transfer half on the old
-    # remote and half on the new one would leave neither with the backup.
+def location_busy(entry: ConfigEntry) -> bool:
+    """Return True if a backup is being uploaded, downloaded or deleted there."""
+    # Its config is about to be replaced and the location reloaded, and an
+    # operation half on the old remote and half on the new one would leave
+    # neither with the backup.
     rclone: Rclone | None = getattr(entry, "runtime_data", None)
-    return rclone is not None and rclone.active_transfers > 0
+    return rclone is not None and rclone.active_operations > 0

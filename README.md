@@ -148,6 +148,12 @@ Configure**:
 - Each backup is two files in the folder you chose: the `.tar` archive and a
   `.metadata.json` file next to it. Home Assistant lists backups from the metadata
   files.
+- An upload never writes over a file that's already in the folder: on some
+  backends (SFTP, pCloud) a failed upload would take that file with it. If the
+  name is taken (the same backup sent again, or a file copied in by hand), the
+  new copy's names get a short suffix, such as `.4e5f6a7b.tar`, and the copy it
+  replaces is deleted only once the new one is complete. The same backup sent
+  again with the same size and encryption is left as it is.
 - An upload or delete that's cut short (Home Assistant restarting, say) can leave
   a metadata file without its archive, and some backends leave a `.partial`
   file. These never show up as backups, so retention would never remove them.
@@ -239,7 +245,8 @@ Install this integration and add the same remote first, then restore from it und
   pfSense and OPNsense among others, fires at about five connections in two
   minutes. Look for Home Assistant in the router's threat log and add an
   exception for it and the server. SSH rate limits on the server itself
-  (fail2ban, CSF, `ufw limit`) do the same.
+  (fail2ban, CSF, `ufw limit`) do the same. [Issue 15](https://github.com/oculusdrifts/HomeAssistant-rclone/issues/15)
+  has the details.
 - **Setup failed and isn't retried.** Something only you can change: there's no
   rclone download for this machine, the **rclone binary** set under Advanced
   isn't a program, or rclone doesn't know a backend in the config or one of the
