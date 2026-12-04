@@ -68,6 +68,20 @@ Add the integration again for each remote or folder you want as a separate locat
   for rclone to use. When rclone refreshes an OAuth token, the new token is saved
   back to the config entry.
 
+## Deleted backups and the provider's trash
+
+When Home Assistant's retention deletes an old backup, rclone deletes it the way the
+provider normally does. On many providers that means it goes to a trash or recycle
+bin first. Whether the trash counts against your storage, and how long it's kept,
+depends on the provider, so check before keeping many copies on a small plan. Some
+rclone backends have an option to delete permanently instead; it can go in the
+config you paste.
+
+- **pCloud:** deleted backups go to the pCloud trash, which doesn't count against
+  your quota. pCloud keeps them for 15 days on Free and 30 days on Premium and
+  Lifetime plans. Don't use `rclone cleanup` to empty it: on pCloud it clears the
+  whole trash, not just backups.
+
 ## Encryption
 
 Home Assistant encrypts backups it sends to other locations with your backup
