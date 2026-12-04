@@ -202,17 +202,6 @@ depends on the provider, so check before keeping many copies on a small plan. So
 rclone backends have an option to delete permanently instead; it can go in the
 config you paste.
 
-- **pCloud:** deleted backups go to the pCloud trash, which doesn't count against
-  your quota. pCloud keeps them for 15 days on Free and 30 days on Premium and
-  Lifetime plans. Don't use `rclone cleanup` to empty it: on pCloud it clears the
-  whole trash, not just backups.
-- **Drime:** deleted backups go to the Drime trash and still count against your
-  storage, and rclone can't empty it. To delete backups for good instead, add
-  `hard_delete = true` to the remote's section in the config you paste.
-- **Filen:** deleted backups go to the Filen trash, and rclone has no option to
-  delete them for good. Empty the trash in Filen's apps if you need the space;
-  `rclone cleanup` would empty the whole trash, not just backups.
-
 ## Encryption
 
 Home Assistant encrypts backups it sends to other locations with your backup
