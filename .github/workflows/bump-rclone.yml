@@ -1,0 +1,154 @@
+name: Bump rclone
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: bump-rclone
+
+env:
+  # rclone's release signing key, as given on https://rclone.org/release_signing/
+  # and in the TXT record of key.rclone.org.
+  RCLONE_KEY_FINGERPRINT: FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pinned: ${{ steps.latest.outputs.pinned }}
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for a newer release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/rclone/rclone/releases/latest --jq .tag_name)
+          if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected rclone release tag: $tag"
+            exit 1
+          fi
+          version=${tag#v}
+          pin=$(python3 scripts/bump_rclone.py --show amd64)
+          read -r pinned _ <<< "$pin"
+          echo "Pinned: $pinned, latest release: $version"
+
+          newest=$(printf '%s\n' "$pinned" "$version" | sort -V | tail -n 1)
+          if [ "$newest" = "$pinned" ]; then
+            exit 0
+          fi
+
+          # Closed pull requests count too, so a release that was turned down
+          # isn't proposed again.
+          branch="bump-rclone-$version"
+          heads=$(git ls-remote --heads origin "refs/heads/$branch")
+          prs=$(gh pr list --head "$branch" --state all --json number --jq length)
+          if [ -n "$heads" ] || [ "$prs" != 0 ]; then
+            echo "A branch or pull request for $branch already exists"
+            exit 0
+          fi
+
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  bump:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      PINNED: ${{ needs.check.outputs.pinned }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Verify SHA256SUMS
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO "https://github.com/rclone/rclone/releases/download/v${VERSION}/SHA256SUMS"
+          curl -fsSLo KEYS https://rclone.org/KEYS
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import KEYS
+          gpg --batch --export "$RCLONE_KEY_FINGERPRINT" > rclone.gpg
+          if [ ! -s rclone.gpg ]; then
+            echo "::error::Key $RCLONE_KEY_FINGERPRINT is not in rclone's KEYS file"
+            exit 1
+          fi
+          # Only the pinned key is in this keyring, and only the signed text is
+          # written out.
+          gpgv --keyring "$RUNNER_TEMP/rclone.gpg" --output SHA256SUMS.signed SHA256SUMS
+
+      - name: Pin the new release
+        run: python scripts/bump_rclone.py "$VERSION" "$RUNNER_TEMP/SHA256SUMS.signed"
+
+      # Installed the same way as in tests.yml, from what binary.py now pins.
+      - name: Install rclone
+        run: |
+          pin=$(python scripts/bump_rclone.py --show amd64)
+          read -r version sha256 <<< "$pin"
+          if [ "$version" != "$VERSION" ]; then
+            echo "::error::binary.py pins $version, not $VERSION"
+            exit 1
+          fi
+          zip="$RUNNER_TEMP/rclone.zip"
+          curl -fsSLo "$zip" "https://github.com/rclone/rclone/releases/download/v${version}/rclone-v${version}-linux-amd64.zip"
+          echo "${sha256}  $zip" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          unzip -j "$zip" "rclone-v${version}-linux-amd64/rclone" -d "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - run: pip install -r requirements_test.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest
+
+      - name: Open a pull request
+        env:
+          # GITHUB_TOKEN can open the pull request once "Allow GitHub Actions to
+          # create and approve pull requests" is ticked under Settings →
+          # Actions → General, but pull requests it opens don't start the Tests
+          # workflow; the run above stands in for that. A fine-grained token in
+          # RCLONE_BUMP_TOKEN, with read and write access to this repository's
+          # contents and pull requests, opens one that does.
+          GH_TOKEN: ${{ secrets.RCLONE_BUMP_TOKEN || github.token }}
+        run: |
+          branch="bump-rclone-$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -m "Bump rclone to $VERSION" -- custom_components/rclone_backup/binary.py
+          gh auth setup-git
+          git push origin "$branch"
+
+          cat > "$RUNNER_TEMP/body.md" <<EOF
+          Moves the pinned rclone from $PINNED to $VERSION.
+
+          - Release notes: https://rclone.org/changelog/
+          - Release: https://github.com/rclone/rclone/releases/tag/v$VERSION
+
+          The checksums in binary.py come from the release's SHA256SUMS. Its signature was verified against rclone's release signing key ($RCLONE_KEY_FINGERPRINT) before the hashes were read.
+
+          ruff and pytest passed with rclone $VERSION in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.
+          EOF
+          if ! gh pr create --head "$branch" --title "Bump rclone to $VERSION" --body-file "$RUNNER_TEMP/body.md"; then
+            # Later runs see the branch and leave it, so say where it is.
+            echo "::error::$branch was pushed but no pull request could be opened. Open one from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$branch"
+            exit 1
+          fi
