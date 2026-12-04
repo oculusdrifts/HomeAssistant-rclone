@@ -87,9 +87,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
         stall_minutes=entry.options.get(CONF_STALL_TIMEOUT, DEFAULT_STALL_MINUTES),
         extra_args=entry_flags(entry.options),
     )
-    await hass.async_add_executor_job(
-        rclone.write_config, entry.data[CONF_RCLONE_CONFIG]
-    )
+    stored = entry.data[CONF_RCLONE_CONFIG]
+    text = await hass.async_add_executor_job(rclone.restore_config, stored)
+    if text != stored:
+        _LOGGER.debug("Keeping the newer token rclone saved before the restart")
+        store_config(text)
     try:
         await rclone.mkdir()
     except RcloneError as err:

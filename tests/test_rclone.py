@@ -8,7 +8,14 @@ import time
 
 import pytest
 
-from custom_components.rclone_backup.rclone import Rclone, RcloneError, last_log_line
+from custom_components.rclone_backup import rclone as rclone_module
+from custom_components.rclone_backup.rclone import (
+    FAIL_FAST_ARGS,
+    Rclone,
+    RcloneError,
+    last_log_line,
+    newer_tokens,
+)
 
 
 def make_rclone(binary: str, tmp_path: Path, root: str, **kwargs) -> Rclone:
@@ -30,6 +37,8 @@ async def chunked(data: bytes, size: int = 7000) -> AsyncIterator[bytes]:
         ("", "a.tar", "remote:a.tar"),
         ("", "", "remote:"),
         ("/srv/backups", "a.tar", "remote:/srv/backups/a.tar"),
+        ("/", "a.tar", "remote:/a.tar"),
+        ("/", "", "remote:/"),
     ],
 )
 async def test_remote_path(root: str, name: str, expected: str, tmp_path: Path) -> None:
@@ -164,7 +173,9 @@ async def test_download_closed_early(rclone_binary: str, tmp_path: Path) -> None
 
     stream = rclone.download("big.tar")
     assert await anext(stream)
+    assert rclone.active_transfers == 1
     await stream.aclose()
+    assert rclone.active_transfers == 0
 
 
 async def test_files_round_trip(rclone_binary: str, tmp_path: Path) -> None:
@@ -297,3 +308,192 @@ async def test_config_file_permissions(tmp_path: Path) -> None:
     assert (tmp_path / "sub" / "rclone.conf").stat().st_mode & 0o777 == 0o600
     rclone.remove_config()
     assert not (tmp_path / "sub" / "rclone.conf").exists()
+
+
+def fake_rclone(tmp_path: Path, body: str, **kwargs) -> tuple[Rclone, Path]:
+    """Return a wrapper whose rclone is a shell script, and its log file."""
+    log = tmp_path / "calls.log"
+    script = tmp_path / "fake-rclone"
+    script.write_text(
+        f"#!/bin/sh\nLOG={log}\nCONF={tmp_path / 'rclone.conf'}\n{body}\n"
+    )
+    script.chmod(0o755)
+    rclone = Rclone(str(script), tmp_path / "rclone.conf", "r", "x", **kwargs)
+    rclone.write_config(OLD_CONFIG)
+    return rclone, log
+
+
+def token(expiry: str, refresh: str = "r1") -> str:
+    return (
+        f'{{"access_token":"a","token_type":"Bearer","refresh_token":"{refresh}",'
+        f'"expiry":"{expiry}"}}'
+    )
+
+
+OLD_TOKEN = token("2026-12-04T10:00:00.123456789Z", "r1")
+NEW_TOKEN = token("2026-12-04T11:00:00.987654321+01:00", "r2")
+OLD_CONFIG = f"[r]\ntype = box\ntoken = {OLD_TOKEN}\n"
+NEW_CONFIG = f"[r]\ntype = box\ntoken = {NEW_TOKEN}\n"
+
+
+async def test_short_commands_fail_fast(tmp_path: Path) -> None:
+    rclone, log = fake_rclone(tmp_path, 'echo "$@" >> $LOG; cat > /dev/null')
+
+    await rclone.mkdir()
+    await rclone.upload("a.tar", chunked(b"x" * 10), 10)
+
+    mkdir, rcat = log.read_text().splitlines()
+    assert " ".join(FAIL_FAST_ARGS) + " mkdir" in mkdir
+    # Transfers keep rclone's own retries; the stall timeout covers them.
+    assert "--contimeout" not in rcat
+
+
+async def test_short_command_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rclone_module, "COMMAND_TIMEOUT", 0.5)
+    rclone, _ = fake_rclone(tmp_path, "exec sleep 60", stall_timeout=600)
+    started = time.monotonic()
+
+    with pytest.raises(RcloneError, match=r"after 0.5 seconds"):
+        await rclone.list_files()
+    assert time.monotonic() - started < 10
+
+
+async def test_short_commands_run_one_at_a_time(tmp_path: Path) -> None:
+    rclone, log = fake_rclone(
+        tmp_path, "echo start >> $LOG; sleep 0.3; echo end >> $LOG; echo '[]'"
+    )
+
+    await asyncio.gather(rclone.list_files(), rclone.list_files(), rclone.mkdir())
+
+    assert log.read_text().split() == ["start", "end"] * 3
+
+
+async def test_retry_after_another_run_refreshed(tmp_path: Path) -> None:
+    # The first run finds its refresh token already used: another rclone
+    # refreshed it and saved the new token. The second run succeeds.
+    changes: list[str] = []
+    rclone, log = fake_rclone(
+        tmp_path,
+        f"""echo run >> $LOG
+if [ $(wc -l < $LOG) -eq 1 ]; then
+  printf '%s' '{NEW_CONFIG}' > $CONF
+  echo "CRITICAL: couldn't fetch token: invalid_grant: maybe token expired?" >&2
+  exit 1
+fi
+echo '[]'""",
+        on_config_change=changes.append,
+    )
+
+    assert await rclone.list_files() == []
+
+    assert log.read_text().split() == ["run", "run"]
+    assert changes == [NEW_CONFIG]
+
+
+async def test_rejected_credentials_without_refresh(tmp_path: Path) -> None:
+    rclone, log = fake_rclone(
+        tmp_path,
+        """echo run >> $LOG
+echo "CRITICAL: couldn't fetch token: invalid_grant: maybe token expired?" >&2
+exit 1""",
+    )
+
+    with pytest.raises(RcloneError) as excinfo:
+        await rclone.list_files()
+
+    assert excinfo.value.auth_failed
+    assert log.read_text().split() == ["run"]
+
+
+async def test_transfer_rejected_after_another_run_refreshed(tmp_path: Path) -> None:
+    rclone, _ = fake_rclone(
+        tmp_path,
+        f"""cat > /dev/null
+printf '%s' '{NEW_CONFIG}' > $CONF
+echo "ERROR : invalid_grant" >&2
+exit 1""",
+    )
+
+    with pytest.raises(RcloneError) as excinfo:
+        await rclone.upload("a.tar", chunked(b"x" * 10), 10)
+
+    assert excinfo.value.credentials_rejected
+    # The stored credentials are fine, so no new ones are asked for.
+    assert not excinfo.value.auth_failed
+
+
+async def test_token_kept_when_stopped(tmp_path: Path) -> None:
+    changes: list[str] = []
+    rclone, _ = fake_rclone(
+        tmp_path,
+        f"printf '%s' '{NEW_CONFIG}' > $CONF; exec sleep 60",
+        on_config_change=changes.append,
+        stall_timeout=0.5,
+    )
+
+    with pytest.raises(RcloneError, match="without progress"):
+        async for _ in rclone.download("a.tar"):
+            pass
+
+    assert changes == [NEW_CONFIG]
+
+
+@pytest.mark.parametrize(
+    ("stored", "on_disk", "expected"),
+    [
+        # rclone refreshed the token and Home Assistant never read it back.
+        (OLD_CONFIG, NEW_CONFIG, NEW_CONFIG),
+        # A reauth stored a newer token than the file has.
+        (NEW_CONFIG, OLD_CONFIG, NEW_CONFIG),
+        (OLD_CONFIG, OLD_CONFIG, OLD_CONFIG),
+        # Anything but the token differs: the stored config was changed on purpose.
+        (OLD_CONFIG, NEW_CONFIG.replace("box", "onedrive"), OLD_CONFIG),
+        (OLD_CONFIG, NEW_CONFIG + "[other]\ntype = local\n", OLD_CONFIG),
+        (OLD_CONFIG, "not config", OLD_CONFIG),
+        (OLD_CONFIG, "[r]\ntype = box\ntoken = {broken\n", OLD_CONFIG),
+    ],
+)
+async def test_newer_tokens(stored: str, on_disk: str, expected: str) -> None:
+    assert newer_tokens(stored, on_disk) == expected
+
+
+async def test_read_files_skips_large_files(rclone_binary: str, tmp_path: Path) -> None:
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+    await rclone.mkdir()
+    await rclone.write_file("small.metadata.json", b"{}")
+    (tmp_path / "remote" / "big.metadata.json").write_bytes(b"x" * 2_000_000)
+
+    assert await rclone.read_files("*.metadata.json") == [b"{}"]
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        # One file couldn't be read: the others are still returned.
+        ("ERROR : b.metadata.json: object is in archive storage", [b"one", b"two"]),
+        # Rejected credentials are never papered over.
+        ("ERROR : list failed: 401 Unauthorized", None),
+    ],
+)
+async def test_read_files_partial_output(
+    tmp_path: Path, stderr: str, expected: list[bytes] | None
+) -> None:
+    sep = rclone_module._SEPARATOR
+    rclone, _ = fake_rclone(
+        tmp_path, f"printf 'one{sep}two{sep}'; echo '{stderr}' >&2; exit 1"
+    )
+
+    if expected is None:
+        with pytest.raises(RcloneError, match="401"):
+            await rclone.read_files("*.metadata.json")
+    else:
+        assert await rclone.read_files("*.metadata.json") == expected
+
+
+async def test_read_files_error_without_output(tmp_path: Path) -> None:
+    rclone, _ = fake_rclone(tmp_path, "echo 'ERROR : timeout' >&2; exit 1")
+
+    with pytest.raises(RcloneError, match="timeout"):
+        await rclone.read_files("*.metadata.json")

@@ -2,6 +2,7 @@
 
 import configparser
 from datetime import UTC, datetime
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -33,12 +34,22 @@ def describe_config(text: str) -> dict[str, Any]:
     return remotes
 
 
+# rclone's errors quote URLs, and some carry a credential in the path (a
+# Nextcloud public share's token, for one). Only the host is kept.
+_URL = re.compile(r"\b([a-z][a-z0-9+.-]*://[^/\s\"']+)[^\s\"']*", re.IGNORECASE)
+
+
+def redact_urls(text: str) -> str:
+    """Replace everything after the host in each URL in text."""
+    return _URL.sub(r"\1/...", text)
+
+
 async def describe_folder(rclone: Rclone) -> dict[str, Any]:
     """Count what's in the backup folder."""
     try:
         files = await rclone.list_files()
     except RcloneError as err:
-        return {"error": err.reason}
+        return {"error": redact_urls(err.reason)}
     names = [file["Name"] for file in files]
     return {
         "files": len(files),
@@ -70,7 +81,7 @@ async def async_get_config_entry_diagnostics(
     try:
         data["rclone_version"] = await rclone.version()
     except RcloneError as err:
-        data["rclone_version"] = {"error": err.reason}
+        data["rclone_version"] = {"error": redact_urls(err.reason)}
     data["folder"] = await describe_folder(rclone)
     if rclone.last_error is not None:
         when, err = rclone.last_error
@@ -78,6 +89,6 @@ async def async_get_config_entry_diagnostics(
             "time": datetime.fromtimestamp(when, UTC).isoformat(),
             "command": err.command,
             "exit_code": err.returncode,
-            "message": err.reason,
+            "message": redact_urls(err.reason),
         }
     return data

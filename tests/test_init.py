@@ -10,6 +10,8 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.rclone_backup.binary import RcloneBinaryError
 from custom_components.rclone_backup.const import CONF_RCLONE_CONFIG, DOMAIN
 
+from .test_rclone import NEW_TOKEN, OLD_TOKEN
+
 
 def config_copy(config_dir: Path, entry: MockConfigEntry) -> Path:
     return config_dir / ".cache" / DOMAIN / "config" / f"{entry.entry_id}.conf"
@@ -69,3 +71,25 @@ async def test_retry_when_binary_unavailable(
         await hass.async_block_till_done()
 
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_newer_token_on_disk_is_kept(
+    hass: HomeAssistant, config_entry: MockConfigEntry, config_dir: Path
+) -> None:
+    # As if Home Assistant stopped after rclone refreshed the token but
+    # before the new one was read back.
+    stored = f"[local]\ntype = local\ntoken = {OLD_TOKEN}\n"
+    on_disk = f"[local]\ntype = local\ntoken = {NEW_TOKEN}\n"
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, data={**config_entry.data, CONF_RCLONE_CONFIG: stored}
+    )
+    copy = config_copy(config_dir, config_entry)
+    copy.parent.mkdir(parents=True)
+    copy.write_text(on_disk)
+
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.data[CONF_RCLONE_CONFIG] == on_disk
+    assert copy.read_text() == on_disk

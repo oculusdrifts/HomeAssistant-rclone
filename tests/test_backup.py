@@ -23,6 +23,7 @@ from custom_components.rclone_backup.backup import (
     RcloneBackupAgent,
     async_get_backup_agents,
     backup_filenames,
+    stored_backups,
 )
 from custom_components.rclone_backup.const import (
     CONF_PATH,
@@ -254,11 +255,16 @@ async def test_sweep_leftovers(hass: HomeAssistant, remote_dir: Path) -> None:
         json.dumps({"version": 1, "archive": archive, "backup": kept.as_dict()})
     )
     leftovers = [
-        "Upload_2026-12-01_05.29_11111111.tar",
         "Delete_2026-12-01_05.29_22222222.metadata.json",
         "Upload_2026-12-01_05.29_33333333.tar.0a1b2c3d.partial",
     ]
-    others = ["notes.tar", "photo.jpg", "Upload_2026-12-01_05.29_44444444.tar.bak"]
+    # An archive without metadata may have been copied in by hand.
+    others = [
+        "notes.tar",
+        "photo.jpg",
+        "Upload_2026-12-01_05.29_44444444.tar.bak",
+        "Upload_2026-12-01_05.29_11111111.tar",
+    ]
     for name in leftovers + others:
         (remote_dir / name).write_bytes(b"x")
     two_days_ago = time.time() - 2 * 86400
@@ -301,3 +307,153 @@ async def test_rejected_credentials_during_use_start_reauth(
 
     [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert flow["context"]["source"] == "reauth"
+
+
+def listing(*names_and_sizes: tuple[str, int]) -> list[dict[str, object]]:
+    return [{"Name": name, "Size": size} for name, size in names_and_sizes]
+
+
+def document(backup: AgentBackup, archive: str, **changes: object) -> bytes:
+    return json.dumps(
+        {"version": 1, "archive": archive, "backup": {**backup.as_dict(), **changes}}
+    ).encode()
+
+
+async def test_stored_backups_checks_each_document() -> None:
+    backup = make_backup(3)
+    files = listing(
+        ("a.tar", 3),
+        ("a.metadata.json", 100),
+        ("short.tar", 2),
+        ("short.metadata.json", 100),
+        ("nometa.tar", 3),
+        ("unknown.tar", -1),
+        ("unknown.metadata.json", 100),
+    )
+    documents = [
+        document(backup, "a.tar"),
+        # Smaller than the backup: a damaged copy.
+        document(backup, "short.tar", backup_id="short"),
+        # The archive's own metadata file isn't there.
+        document(backup, "nometa.tar", backup_id="nometa"),
+        # Pointing outside the folder, or at a file that isn't an archive.
+        document(backup, "../a.tar", backup_id="up"),
+        document(backup, "sub/a.tar", backup_id="sub"),
+        document(backup, "a.metadata.json", backup_id="meta"),
+        document(backup, "a.tar", backup_id="bad", extra_metadata="x"),
+        json.dumps({"version": 1, "archive": 5, "backup": backup.as_dict()}).encode(),
+        # A backend that doesn't report sizes.
+        document(backup, "unknown.tar", backup_id="unknown"),
+    ]
+
+    found = stored_backups(files, documents)
+
+    assert sorted(found) == ["abc123", "unknown"]
+    assert found["abc123"].archive == "a.tar"
+    assert found["abc123"].metadata == "a.metadata.json"
+
+
+async def test_stored_backups_drops_shared_archive() -> None:
+    # Two backups naming one archive: deleting either would remove the other's.
+    backup = make_backup(3)
+    files = listing(("a.tar", 3), ("a.metadata.json", 100))
+    documents = [document(backup, "a.tar"), document(backup, "a.tar", backup_id="x")]
+
+    assert stored_backups(files, documents) == {}
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_failed_reupload_keeps_the_copy(
+    hass: HomeAssistant, remote_dir: Path
+) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+
+    with pytest.raises(RuntimeError):
+        await agent.async_upload_backup(
+            open_stream=stream_of(data, fail_after=20_000),
+            backup=backup,
+            on_progress=lambda **_: None,
+        )
+
+    assert await agent.async_list_backups() == [backup]
+    archive, _ = backup_filenames(backup)
+    assert (remote_dir / archive).read_bytes() == data
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_short_download_fails(hass: HomeAssistant, remote_dir: Path) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    await agent.async_list_backups()
+    # Cut short after it was listed.
+    archive, _ = backup_filenames(backup)
+    (remote_dir / archive).write_bytes(data[:1000])
+
+    stream = await agent.async_download_backup(backup.backup_id)
+    with pytest.raises(BackupAgentError, match="1000 bytes, expected 50000"):
+        async for _ in stream:
+            pass
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_no_sweep_during_transfer(hass: HomeAssistant, remote_dir: Path) -> None:
+    agent = await get_agent(hass)
+    remote_dir.mkdir(exist_ok=True)
+    leftover = remote_dir / "Delete_2026-12-01_05.29_22222222.metadata.json"
+    leftover.write_text("{}")
+    two_days_ago = time.time() - 2 * 86400
+    os.utime(leftover, (two_days_ago, two_days_ago))
+    rclone = agent._rclone
+
+    rclone.active_transfers = 1
+    await agent.async_list_backups()
+    assert leftover.exists()
+
+    rclone.active_transfers = 0
+    agent._invalidate()
+    await agent.async_list_backups()
+    assert not leftover.exists()
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_listing_overtaken_by_a_change_is_not_cached(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    rclone = agent._rclone
+    list_files = rclone.list_files
+
+    async def list_then_change() -> list[dict[str, object]]:
+        files = await list_files()
+        # An upload finishes while this listing is still reading metadata.
+        agent._invalidate()
+        return files
+
+    monkeypatch.setattr(rclone, "list_files", list_then_change)
+    await agent.async_list_backups()
+    assert agent._cache_expires == 0.0
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_download_closed_early(hass: HomeAssistant) -> None:
+    agent = await get_agent(hass)
+    data = os.urandom(1_000_000)
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+
+    stream = await agent.async_download_backup(backup.backup_id)
+    assert await anext(stream)
+    await stream.aclose()
+
+    assert agent._rclone.active_transfers == 0

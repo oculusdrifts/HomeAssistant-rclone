@@ -60,7 +60,7 @@ async def test_download(
 ) -> None:
     data = release_zip()
     aioclient_mock.get(URL, content=data)
-    stale = managed_binary_path(hass).with_name("rclone-v1.0.0")
+    stale = managed_binary_path(hass, "amd64").with_name("rclone-v1.0.0")
     stale.parent.mkdir(parents=True)
     stale.write_text("old")
 
@@ -68,7 +68,7 @@ async def test_download(
         path = await async_get_rclone_binary(hass)
 
     installed = Path(path)
-    assert installed == managed_binary_path(hass)
+    assert installed == managed_binary_path(hass, "amd64")
     assert installed.read_bytes() == b"#!/bin/sh\necho rclone\n"
     assert installed.stat().st_mode & 0o111
     assert not stale.exists()
@@ -86,7 +86,7 @@ async def test_checksum_mismatch(
 
     with pytest.raises(RcloneBinaryError, match="Checksum mismatch"):
         await async_get_rclone_binary(hass)
-    assert not managed_binary_path(hass).exists()
+    assert not managed_binary_path(hass, "amd64").exists()
 
 
 @pytest.mark.usefixtures("amd64")
@@ -101,7 +101,7 @@ async def test_unexpected_layout(
         pytest.raises(RcloneBinaryError, match="layout"),
     ):
         await async_get_rclone_binary(hass)
-    assert not list(managed_binary_path(hass).parent.iterdir())
+    assert not list(managed_binary_path(hass, "amd64").parent.iterdir())
 
 
 @pytest.mark.usefixtures("amd64")
@@ -140,3 +140,23 @@ async def test_arch_unsupported(system: str, machine: str) -> None:
         pytest.raises(RcloneBinaryError),
     ):
         rclone_arch()
+
+
+@pytest.mark.usefixtures("amd64")
+async def test_binary_for_another_cpu_replaced(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    # A config folder restored onto a machine with a different CPU.
+    data = release_zip()
+    aioclient_mock.get(URL, content=data)
+    other = managed_binary_path(hass, "arm64")
+    other.parent.mkdir(parents=True)
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+
+    with patch.dict(binary.RCLONE_SHA256, {"amd64": hashlib.sha256(data).hexdigest()}):
+        path = await async_get_rclone_binary(hass)
+
+    assert path == str(managed_binary_path(hass, "amd64"))
+    assert aioclient_mock.call_count == 1
+    assert not other.exists()

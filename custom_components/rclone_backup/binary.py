@@ -64,9 +64,11 @@ def rclone_arch() -> str:
     return arch
 
 
-def managed_binary_path(hass: HomeAssistant) -> Path:
+def managed_binary_path(hass: HomeAssistant, arch: str) -> Path:
     """Return where the downloaded binary is kept."""
-    return working_dir(hass) / "bin" / f"rclone-v{RCLONE_VERSION}"
+    # The architecture is in the name, so a config folder copied to a
+    # different machine doesn't run a binary built for another CPU.
+    return working_dir(hass) / "bin" / f"rclone-v{RCLONE_VERSION}-{arch}"
 
 
 async def async_get_rclone_binary(
@@ -78,13 +80,13 @@ async def async_get_rclone_binary(
             raise RcloneBinaryError(f"{configured_path} is not an executable file")
         return configured_path
 
-    target = managed_binary_path(hass)
+    arch = rclone_arch()
+    target = managed_binary_path(hass, arch)
     lock = hass.data.setdefault(_DOWNLOAD_LOCK, asyncio.Lock())
     async with lock:
         if await hass.async_add_executor_job(_is_executable, str(target)):
             return str(target)
 
-        arch = rclone_arch()
         url = DOWNLOAD_URL.format(version=RCLONE_VERSION, arch=arch)
         _LOGGER.info("Downloading rclone %s for %s", RCLONE_VERSION, arch)
         session = async_get_clientsession(hass)

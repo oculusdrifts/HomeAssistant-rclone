@@ -49,7 +49,10 @@ jobs:
           # isn't proposed again.
           branch="bump-rclone-$version"
           heads=$(git ls-remote --heads origin "refs/heads/$branch")
-          prs=$(gh pr list --head "$branch" --state all --json number --jq length)
+          # Only this repository's own branches count, not a fork's
+          # pull request that happens to use the same branch name.
+          prs=$(gh pr list --head "$branch" --state all --json headRepositoryOwner \
+            --jq "[.[] | select(.headRepositoryOwner.login == \"$GITHUB_REPOSITORY_OWNER\")] | length")
           if [ -n "$heads" ] || [ "$prs" != 0 ]; then
             echo "A branch or pull request for $branch already exists"
             exit 0
@@ -89,6 +92,17 @@ jobs:
           gpg --batch --export "$RCLONE_KEY_FINGERPRINT" > rclone.gpg
           if [ ! -s rclone.gpg ]; then
             echo "::error::Key $RCLONE_KEY_FINGERPRINT is not in rclone's KEYS file"
+            exit 1
+          fi
+          # gpg, unlike gpgv, refuses a revoked or expired key: it reports
+          # REVKEYSIG or EXPKEYSIG instead of GOODSIG. VALIDSIG ends with the
+          # primary key's fingerprint, which must be the pinned one.
+          gpg --batch --no-default-keyring --keyring "$RUNNER_TEMP/rclone.gpg" \
+            --status-fd 1 --verify SHA256SUMS 2>/dev/null > status.txt || true
+          if ! grep -q '^\[GNUPG:\] GOODSIG ' status.txt ||
+             ! grep -Eq "^\[GNUPG:\] VALIDSIG .* ${RCLONE_KEY_FINGERPRINT}\$" status.txt; then
+            echo "::error::SHA256SUMS is not signed by a valid, unrevoked $RCLONE_KEY_FINGERPRINT"
+            cat status.txt
             exit 1
           fi
           # Only the pinned key is in this keyring, and only the signed text is

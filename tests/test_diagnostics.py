@@ -19,7 +19,10 @@ from custom_components.rclone_backup.const import (
     CONF_REMOTE,
     DOMAIN,
 )
-from custom_components.rclone_backup.diagnostics import describe_config
+from custom_components.rclone_backup.diagnostics import (
+    describe_config,
+    redact_urls,
+)
 from custom_components.rclone_backup.rclone import RcloneError
 
 SECRET = "hunter2-not-for-diagnostics"
@@ -88,3 +91,21 @@ async def test_diagnostics(
     }
     assert result["last_error"]["command"] == "lsjson"
     assert "missing" in result["last_error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            'Propfind "https://cloud.example.com/public.php/webdav/s3cr3tToken/": 401',
+            'Propfind "https://cloud.example.com/...": 401',
+        ),
+        (
+            "couldn't connect to sftp://u@host:22/home/u?x=1 refused",
+            "couldn't connect to sftp://u@host:22/... refused",
+        ),
+        ("directory not found", "directory not found"),
+    ],
+)
+async def test_redact_urls(text: str, expected: str) -> None:
+    assert redact_urls(text) == expected

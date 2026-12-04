@@ -57,7 +57,7 @@ from .guided import (
     WEBDAV_VENDORS,
     GuidedError,
 )
-from .rclone import RcloneError
+from .rclone import Rclone, RcloneError
 
 
 def parse_remotes(text: str) -> list[str]:
@@ -228,7 +228,9 @@ def read_location(user_input: dict[str, Any]) -> tuple[str, str, str, str]:
     """Return the config text, remote, folder and rclone path from a form."""
     text = user_input.get(CONF_RCLONE_CONFIG, "").strip()
     remote = user_input.get(CONF_REMOTE, "").strip().removesuffix(":")
-    path = user_input[CONF_PATH].strip().rstrip("/")
+    path = user_input[CONF_PATH].strip()
+    # "/" stays: on SFTP it's the server's root, not the user's home.
+    path = path.rstrip("/") or path[:1]
     rclone_path = user_input.get(SECTION_ADVANCED, {}).get(CONF_RCLONE_PATH, "").strip()
     return text + "\n" if text else "", remote, path, rclone_path
 
@@ -389,6 +391,8 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             text = user_input[CONF_RCLONE_CONFIG].strip() + "\n"
             remote, errors = choose_remote(text, remote)
+            if not errors and transferring(entry):
+                errors["base"] = "transfer_in_progress"
             if not errors:
                 result = await async_check_remote(
                     self.hass,
@@ -430,6 +434,8 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                 if other.entry_id != entry.entry_id
             ):
                 errors["base"] = "already_configured"
+            if not errors and transferring(entry):
+                errors["base"] = "transfer_in_progress"
             if not errors:
                 result = await async_check_remote(
                     self.hass,
@@ -509,15 +515,7 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
                 placeholders["flag"] = err.flag
             else:
                 # rclone checks the values, such as a --bwlimit it can't parse.
-                data = self.config_entry.data
-                result = await async_check_remote(
-                    self.hass,
-                    data[CONF_RCLONE_CONFIG],
-                    data[CONF_REMOTE],
-                    data[CONF_PATH],
-                    data.get(CONF_RCLONE_PATH),
-                    flags,
-                )
+                result = await self._async_check_flags(flags)
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
                 else:
@@ -536,3 +534,34 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
             errors=errors,
             description_placeholders=placeholders,
         )
+
+    async def _async_check_flags(self, flags: list[str]) -> str | tuple[str, str]:
+        entry = self.config_entry
+        rclone: Rclone | None = getattr(entry, "runtime_data", None)
+        if rclone is None:
+            data = entry.data
+            return await async_check_remote(
+                self.hass,
+                data[CONF_RCLONE_CONFIG],
+                data[CONF_REMOTE],
+                data[CONF_PATH],
+                data.get(CONF_RCLONE_PATH),
+                flags,
+            )
+        # Through the location's own config file, so a token refreshed now
+        # is stored with the entry, as any other run's would be.
+        check = rclone.with_extra_args(flags)
+        try:
+            await check.mkdir()
+            await check.list_files()
+        except RcloneError as err:
+            return "cannot_connect", err.reason
+        return ""
+
+
+def transferring(entry: ConfigEntry) -> bool:
+    """Return True if the location is uploading or downloading a backup."""
+    # Its config is about to be replaced, and a transfer half on the old
+    # remote and half on the new one would leave neither with the backup.
+    rclone: Rclone | None = getattr(entry, "runtime_data", None)
+    return rclone is not None and rclone.active_transfers > 0

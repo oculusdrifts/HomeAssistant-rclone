@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -9,6 +10,7 @@ from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.rclone_backup.config_flow import read_location
 from custom_components.rclone_backup.const import (
     CONF_EXTRA_FLAGS,
     CONF_PATH,
@@ -304,3 +306,64 @@ async def test_reconfigure_errors(
         result["flow_id"], form("", "nowhere", str(tmp_path / "x"), binary)
     )
     assert result["errors"] == {CONF_REMOTE: "remote_not_found"}
+
+
+async def test_options_checked_through_the_loaded_entry(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    # A loaded location checks the flags with its own config file, so a token
+    # rclone refreshes meanwhile is kept with the entry.
+    with patch(
+        "custom_components.rclone_backup.config_flow.async_check_remote",
+        side_effect=AssertionError("checked with a temporary config"),
+    ):
+        result = await configure_options(
+            hass, setup_entry, {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 5}
+        )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_reconfigure_refused_during_transfer(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, tmp_path: Path
+) -> None:
+    setup_entry.runtime_data.active_transfers = 1
+    result = await start_reconfigure(hass, setup_entry)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        form("", "", str(tmp_path / "x"), setup_entry.data[CONF_RCLONE_PATH]),
+    )
+
+    assert result["errors"] == {"base": "transfer_in_progress"}
+    setup_entry.runtime_data.active_transfers = 0
+
+
+async def test_reauth_refused_during_transfer(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    setup_entry.runtime_data.active_transfers = 1
+    result = await setup_entry.start_reauth_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_RCLONE_CONFIG: LOCAL_CONFIG}
+    )
+
+    assert result["errors"] == {"base": "transfer_in_progress"}
+    assert setup_entry.data[CONF_RCLONE_CONFIG] == LOCAL_CONFIG
+    setup_entry.runtime_data.active_transfers = 0
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (" Backups/ ", "Backups"),
+        ("/srv/backups/", "/srv/backups"),
+        ("/", "/"),
+        ("", ""),
+    ],
+)
+async def test_read_location_path(path: str, expected: str) -> None:
+    _, _, folder, _ = read_location({CONF_PATH: path})
+    assert folder == expected

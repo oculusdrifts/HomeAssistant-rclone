@@ -7,7 +7,9 @@ against rclone's local backend.
 import asyncio
 from asyncio.subprocess import DEVNULL, PIPE, Process
 from collections.abc import AsyncIterator, Callable, Sequence
+import configparser
 import contextlib
+from datetime import UTC, datetime
 import functools
 import json
 import logging
@@ -25,6 +27,18 @@ READ_CHUNK_SIZE = 64 * 1024
 # stopped. Generous because some backends buffer whole chunks (96 MiB on B2)
 # before reading more, which takes a while on a slow uplink.
 DEFAULT_STALL_TIMEOUT = 600
+
+# Short commands (listing, deleting, creating the folder) are waited on as a
+# whole. Home Assistant shows no backups until every location has listed
+# its own, so an unreachable remote has to fail in about a minute rather
+# than retry for ten. rclone's defaults are a 1 minute connect timeout and
+# 10 attempts. Extra flags from the options come later and override these.
+COMMAND_TIMEOUT = 300
+FAIL_FAST_ARGS = ("--contimeout", "20s", "--low-level-retries", "3")
+
+# Metadata files are a few KB. Anything bigger matching the pattern isn't
+# ours, and reading it would only use memory.
+MAX_METADATA_SIZE = "1M"
 
 # https://rclone.org/docs/#exit-code
 EXIT_DIRECTORY_NOT_FOUND = 3
@@ -68,6 +82,11 @@ class RcloneError(Exception):
         self.returncode = returncode
         self.reason = last_log_line(stderr) or f"exit code {returncode}"
         self._stderr = stderr
+        # Set when another rclone run saved new credentials while this one
+        # ran. A rejected token then says nothing about the stored config.
+        self.config_changed = False
+        # What rclone wrote to stdout before it failed.
+        self.output = b""
         super().__init__(f"rclone {command}: {self.reason}")
 
     @property
@@ -76,9 +95,14 @@ class RcloneError(Exception):
         return self.returncode in (EXIT_DIRECTORY_NOT_FOUND, EXIT_FILE_NOT_FOUND)
 
     @property
-    def auth_failed(self) -> bool:
-        """Return True if the remote rejected the credentials."""
+    def credentials_rejected(self) -> bool:
+        """Return True if rclone says the remote turned the credentials down."""
         return _AUTH_FAILED.search(self._stderr) is not None
+
+    @property
+    def auth_failed(self) -> bool:
+        """Return True if the stored credentials no longer work."""
+        return self.credentials_rejected and not self.config_changed
 
 
 async def obscure(binary: str, secret: str) -> str:
@@ -105,6 +129,56 @@ def last_log_line(stderr: str) -> str:
     return _LOG_PREFIX.sub("", lines[-1]) if lines else ""
 
 
+def newer_tokens(stored: str, on_disk: str) -> str:
+    """Return on_disk if it differs from stored only by newer OAuth tokens.
+
+    rclone saves a refreshed token straight to its config file. If Home
+    Assistant stopped before reading that back, the stored copy is behind,
+    and for providers that take each refresh token only once it no longer
+    works. Any other difference means the stored config was changed on
+    purpose (reauth, reconfigure), so it wins.
+    """
+    try:
+        old, new = _sections(stored), _sections(on_disk)
+    except configparser.Error:
+        return stored
+    if old.keys() != new.keys():
+        return stored
+    newer = False
+    for name, settings in old.items():
+        other = new[name]
+        if _without_token(settings) != _without_token(other):
+            return stored
+        if settings.get("token") == other.get("token"):
+            continue
+        if _token_expiry(other.get("token")) <= _token_expiry(settings.get("token")):
+            return stored
+        newer = True
+    return on_disk if newer else stored
+
+
+def _sections(text: str) -> dict[str, dict[str, str]]:
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.optionxform = str  # type: ignore[assignment,method-assign]
+    parser.read_string(text)
+    return {name: dict(parser[name]) for name in parser.sections()}
+
+
+def _without_token(settings: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in settings.items() if key != "token"}
+
+
+def _token_expiry(token: str | None) -> datetime:
+    """Return when an rclone OAuth token expires, or the earliest time if unknown."""
+    try:
+        expiry = json.loads(token or "")["expiry"]
+        # Go writes nanoseconds; Python 3.11+ reads and truncates them.
+        when = datetime.fromisoformat(expiry)
+    except LookupError, TypeError, ValueError:
+        return datetime.min.replace(tzinfo=UTC)
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
 class Rclone:
     """Run rclone commands against one folder on one remote."""
 
@@ -124,15 +198,42 @@ class Rclone:
         self._binary = binary
         self._config_file = config_file
         self._remote = remote
-        self._root = root.rstrip("/")
+        # "/" is the server's root on SFTP, while "" is the user's home.
+        self._root = root.rstrip("/") or root[:1]
         self._cache_dir = cache_dir
         self._on_config_change = on_config_change
         self._stall_timeout = stall_timeout
         self._extra_args = list(extra_args)
         self._config_text: str | None = None
+        # Short commands run one at a time, so two of them never refresh an
+        # OAuth token at once: some providers (Box) take each refresh token
+        # only once, and the run that loses is turned down.
+        self._lock = asyncio.Lock()
+        # Uploads and downloads running now.
+        self.active_transfers = 0
         # When and how rclone last failed, for diagnostics. Missing files
         # aren't counted; callers expect those.
         self.last_error: tuple[float, RcloneError] | None = None
+
+    def with_extra_args(self, extra_args: Sequence[str]) -> Rclone:
+        """Return a wrapper for the same config file with other extra flags.
+
+        It shares this one's lock and config file, so a token it refreshes
+        is the one later runs use.
+        """
+        other = Rclone(
+            self._binary,
+            self._config_file,
+            self._remote,
+            self._root,
+            cache_dir=self._cache_dir,
+            on_config_change=self._on_config_change,
+            stall_timeout=self._stall_timeout,
+            extra_args=extra_args,
+        )
+        other._lock = self._lock
+        other._config_text = self._config_text
+        return other
 
     @property
     def config_text(self) -> str | None:
@@ -141,8 +242,9 @@ class Rclone:
 
     def remote_path(self, name: str = "") -> str:
         """Return the rclone path of the backup folder, or of a file in it."""
-        path = "/".join(part for part in (self._root, name) if part)
-        return f"{self._remote}:{path}"
+        if not name or not self._root:
+            return f"{self._remote}:{self._root or name}"
+        return f"{self._remote}:{self._root.rstrip('/')}/{name}"
 
     def write_config(self, text: str) -> None:
         """Write the config file rclone reads. This blocks."""
@@ -153,6 +255,19 @@ class Rclone:
             file.write(text)
         os.replace(partial, self._config_file)
         self._config_text = text
+
+    def restore_config(self, stored: str) -> str:
+        """Write the stored config, unless the file already holds newer tokens.
+
+        Returns the config written. This blocks.
+        """
+        try:
+            on_disk = self._config_file.read_text(encoding="utf-8")
+        except OSError:
+            on_disk = None
+        text = stored if on_disk is None else newer_tokens(stored, on_disk)
+        self.write_config(text)
+        return text
 
     def remove_config(self) -> None:
         """Delete the config file, which holds the remote's credentials. This blocks."""
@@ -198,6 +313,8 @@ class Rclone:
                 "1",
                 "--include",
                 pattern,
+                "--max-size",
+                MAX_METADATA_SIZE,
                 "--separator",
                 _SEPARATOR,
                 self.remote_path(),
@@ -205,7 +322,12 @@ class Rclone:
         except RcloneError as err:
             if err.returncode == EXIT_DIRECTORY_NOT_FOUND:
                 return []
-            raise
+            if not err.output.strip() or err.credentials_rejected:
+                raise
+            # rclone carries on past a file it can't read (one moved to
+            # archive storage, say), so keep the ones it did read.
+            _LOGGER.warning("Could not read every %s file: %s", pattern, err.reason)
+            output = err.output
         return [part for part in output.split(_SEPARATOR.encode()) if part.strip()]
 
     async def write_file(self, name: str, data: bytes) -> None:
@@ -231,6 +353,20 @@ class Rclone:
         the length before an upload starts (pCloud, for one) make rclone spool
         the whole file to local disk first.
         """
+        self.active_transfers += 1
+        try:
+            await self._upload(name, chunks, size, on_progress)
+        finally:
+            self.active_transfers -= 1
+
+    async def _upload(
+        self,
+        name: str,
+        chunks: AsyncIterator[bytes],
+        size: int,
+        on_progress: Callable[[int], None] | None,
+    ) -> None:
+        before = self._config_text
         proc = await asyncio.create_subprocess_exec(
             *self._command("rcat", "--size", str(size), self.remote_path(name)),
             stdin=PIPE,
@@ -240,10 +376,17 @@ class Rclone:
         assert proc.stdin is not None
         assert proc.stderr is not None
         stderr = asyncio.ensure_future(proc.stderr.read())
+        source = aiter(chunks)
         sent = 0
         try:
             try:
-                async for chunk in chunks:
+                while True:
+                    # The backup stream can stall too, and nothing upstream
+                    # gives up on it.
+                    async with self._progress_within("rcat"):
+                        chunk = await anext(source, None)
+                    if chunk is None:
+                        break
                     proc.stdin.write(chunk)
                     async with self._progress_within("rcat"):
                         await proc.stdin.drain()
@@ -262,12 +405,14 @@ class Rclone:
         except BaseException:
             await _stop(proc)
             stderr.cancel()
+            # rclone may have refreshed a token before it was stopped.
+            await self._check_config()
             raise
 
         message = (await stderr).decode(errors="replace")
         await self._check_config()
         if returncode:
-            raise self._failed(RcloneError("rcat", returncode, message))
+            raise self._failed(RcloneError("rcat", returncode, message), before)
         if sent != size:
             raise self._failed(
                 RcloneError("rcat", returncode, f"sent {sent} bytes, expected {size}")
@@ -279,6 +424,17 @@ class Rclone:
         An error from rclone is raised after the last chunk, so a reader that
         gets to the end without an exception has the whole file.
         """
+        self.active_transfers += 1
+        try:
+            # Closed here, so rclone is stopped as soon as the reader stops.
+            async with contextlib.aclosing(self._download(name)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        finally:
+            self.active_transfers -= 1
+
+    async def _download(self, name: str) -> AsyncIterator[bytes]:
+        before = self._config_text
         proc = await asyncio.create_subprocess_exec(
             *self._command("cat", self.remote_path(name)),
             stdin=DEVNULL,
@@ -302,14 +458,15 @@ class Rclone:
             # Includes GeneratorExit when the reader stops early.
             await _stop(proc)
             stderr.cancel()
+            await self._check_config()
             raise
 
         message = (await stderr).decode(errors="replace")
         await self._check_config()
         if returncode:
-            raise self._failed(RcloneError("cat", returncode, message))
+            raise self._failed(RcloneError("cat", returncode, message), before)
 
-    def _command(self, *args: str) -> list[str]:
+    def _command(self, *args: str, fail_fast: bool = False) -> list[str]:
         command = [
             self._binary,
             "--config",
@@ -320,14 +477,19 @@ class Rclone:
         ]
         if self._cache_dir is not None:
             command += ["--cache-dir", str(self._cache_dir)]
+        if fail_fast:
+            command += FAIL_FAST_ARGS
         # Extra flags go after the subcommand, so a flag that wrongly expects
         # a value can't swallow the subcommand.
         return [*command, args[0], *self._extra_args, *args[1:]]
 
     @contextlib.asynccontextmanager
-    async def _progress_within(self, command: str) -> AsyncIterator[None]:
+    async def _progress_within(
+        self, command: str, limit: float | None = None
+    ) -> AsyncIterator[None]:
         """Raise RcloneError if the block takes longer than the stall timeout."""
-        deadline = asyncio.timeout(self._stall_timeout)
+        seconds = self._stall_timeout if limit is None else limit
+        deadline = asyncio.timeout(seconds)
         try:
             async with deadline:
                 yield
@@ -338,34 +500,52 @@ class Rclone:
                 RcloneError(
                     command,
                     None,
-                    f"stopped after {self._stall_timeout:g} seconds without progress",
+                    f"stopped after {seconds:g} seconds without progress",
                 )
             ) from None
 
-    def _failed(self, err: RcloneError) -> RcloneError:
+    def _failed(self, err: RcloneError, before: str | None = None) -> RcloneError:
+        if before is not None:
+            err.config_changed = self._config_text != before
         if not err.not_found:
             self.last_error = (time.time(), err)
         return err
 
     async def _run(self, *args: str, stdin: bytes | None = None) -> bytes:
+        async with self._lock:
+            before = self._config_text
+            try:
+                return await self._run_once(args, stdin, before)
+            except RcloneError as err:
+                if not (err.config_changed and err.credentials_rejected):
+                    raise
+            # A transfer refreshed the token while this ran, and the provider
+            # turned down the one this run used. Try once more with the new one.
+            return await self._run_once(args, stdin, self._config_text)
+
+    async def _run_once(
+        self, args: Sequence[str], stdin: bytes | None, before: str | None
+    ) -> bytes:
         proc = await asyncio.create_subprocess_exec(
-            *self._command(*args),
+            *self._command(*args, fail_fast=True),
             stdin=DEVNULL if stdin is None else PIPE,
             stdout=PIPE,
             stderr=PIPE,
         )
         try:
-            async with self._progress_within(args[0]):
+            limit = min(self._stall_timeout, COMMAND_TIMEOUT)
+            async with self._progress_within(args[0], limit):
                 stdout, stderr = await proc.communicate(stdin)
         except BaseException:
             await _stop(proc)
+            await self._check_config()
             raise
 
         await self._check_config()
         if proc.returncode:
-            raise self._failed(
-                RcloneError(args[0], proc.returncode, stderr.decode(errors="replace"))
-            )
+            err = RcloneError(args[0], proc.returncode, stderr.decode(errors="replace"))
+            err.output = stdout
+            raise self._failed(err, before)
         return stdout
 
     async def _check_config(self) -> None:

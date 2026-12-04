@@ -1,6 +1,7 @@
 """Backup platform for the rclone Backup integration."""
 
 from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import timedelta
 import json
@@ -37,10 +38,9 @@ ORPHAN_AGE = timedelta(days=1)
 SWEEP_INTERVAL = 6 * 3600
 
 # Home Assistant names backups "<name>_<YYYY-MM-DD>_<HH.MM>_<SSffffff>.tar".
-# Only files named like that are ever swept, so anything else kept in the
-# folder is safe.
+# Only metadata and partial files named like that are ever swept. An archive
+# without metadata is left alone: it may be a copy put there by hand.
 _BASE = r".+_\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}_\d{8}"
-_ARCHIVE = re.compile(rf"{_BASE}\.tar")
 _METADATA = re.compile(rf"{_BASE}{re.escape(METADATA_SUFFIX)}")
 # rclone's temporary name on backends that upload to a partial file first.
 _PARTIAL = re.compile(
@@ -92,6 +92,58 @@ class StoredBackup:
     metadata: str
 
 
+def stored_backups(
+    files: list[dict[str, Any]], documents: list[bytes]
+) -> dict[str, StoredBackup]:
+    """Match metadata documents to the archives in the folder.
+
+    A document only counts if it names an archive that has a metadata file
+    of the same name next to it and the size the backup should have.
+    Anything else (a damaged or hand-edited file) is skipped, so it can't
+    point a restore or a delete at another file, or break the list.
+    """
+    sizes = {file["Name"]: file.get("Size", -1) for file in files}
+    found: dict[str, StoredBackup] = {}
+    claimed: dict[str, int] = {}
+    for raw in documents:
+        try:
+            document = json.loads(raw)
+            archive = document["archive"]
+            backup = AgentBackup.from_dict(document["backup"])
+            if not isinstance(archive, str) or not isinstance(
+                backup.extra_metadata, dict
+            ):
+                raise TypeError("unexpected value types")
+        except (ValueError, KeyError, TypeError, AttributeError) as err:
+            _LOGGER.warning("Skipping unreadable backup metadata: %r", err)
+            continue
+        metadata = archive.removesuffix(".tar") + METADATA_SUFFIX
+        if (
+            not archive.endswith(".tar")
+            or "/" in archive
+            or archive not in sizes
+            or metadata not in sizes
+        ):
+            _LOGGER.debug("Skipping %s: no archive and metadata pair", archive)
+            continue
+        # -1 is a backend that can't tell the size.
+        if sizes[archive] not in (backup.size, -1):
+            _LOGGER.warning(
+                "Skipping %s: it's %s bytes, the backup is %s",
+                archive,
+                sizes[archive],
+                backup.size,
+            )
+            continue
+        claimed[archive] = claimed.get(archive, 0) + 1
+        found[backup.backup_id] = StoredBackup(backup, archive, metadata)
+    return {
+        backup_id: stored
+        for backup_id, stored in found.items()
+        if claimed[stored.archive] == 1
+    }
+
+
 class RcloneBackupAgent(BackupAgent):
     """Backup agent that stores backups through rclone."""
 
@@ -107,6 +159,9 @@ class RcloneBackupAgent(BackupAgent):
         self.unique_id = entry.entry_id
         self._cache: dict[str, StoredBackup] = {}
         self._cache_expires = 0.0
+        # Bumped whenever the folder changes, so a listing that started
+        # before the change doesn't get cached.
+        self._generation = 0
         self._next_sweep = 0.0
 
     @override
@@ -125,6 +180,10 @@ class RcloneBackupAgent(BackupAgent):
             "archive": archive,
             "backup": backup.as_dict(),
         }
+        # A copy already here (the same backup sent again) keeps its archive
+        # if this attempt fails. Most backends replace a file only once the
+        # new one is complete.
+        replacing = await self._has_backup(backup.backup_id)
         try:
             await self._rclone.upload(
                 archive,
@@ -136,14 +195,23 @@ class RcloneBackupAgent(BackupAgent):
             # uploading never shows up as a backup.
             await self._rclone.write_file(metadata, json.dumps(document).encode())
         except RcloneError as err:
-            await self._delete_quietly(archive)
+            if not replacing:
+                await self._delete_quietly(archive)
             raise self._agent_error("upload", err) from err
         except Exception:
             # The backup stream itself failed part way through.
-            await self._delete_quietly(archive)
+            if not replacing:
+                await self._delete_quietly(archive)
             raise
         finally:
-            self._cache_expires = 0.0
+            self._invalidate()
+
+    async def _has_backup(self, backup_id: str) -> bool:
+        try:
+            return backup_id in await self._list()
+        except BackupAgentError:
+            # Can't tell, so assume there's a copy worth keeping.
+            return True
 
     @override
     async def async_download_backup(
@@ -151,14 +219,24 @@ class RcloneBackupAgent(BackupAgent):
     ) -> AsyncIterator[bytes]:
         """Download a backup archive."""
         stored = await self._find(backup_id)
-        return self._download(stored.archive)
+        return self._download(stored)
 
-    async def _download(self, archive: str) -> AsyncIterator[bytes]:
+    async def _download(self, stored: StoredBackup) -> AsyncIterator[bytes]:
+        received = 0
         try:
-            async for chunk in self._rclone.download(archive):
-                yield chunk
+            async with aclosing(self._rclone.download(stored.archive)) as chunks:
+                async for chunk in chunks:
+                    received += len(chunk)
+                    yield chunk
         except RcloneError as err:
             raise self._agent_error("download", err) from err
+        # rclone only reports what the remote sent. A shortened archive
+        # mustn't pass as the whole backup.
+        if received != stored.backup.size:
+            raise BackupAgentError(
+                f"Failed to download backups: {stored.archive} is {received} bytes,"
+                f" expected {stored.backup.size}"
+            )
 
     @override
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
@@ -173,7 +251,7 @@ class RcloneBackupAgent(BackupAgent):
         except RcloneError as err:
             raise self._agent_error("delete", err) from err
         finally:
-            self._cache_expires = 0.0
+            self._invalidate()
 
     @override
     async def async_list_backups(self, **kwargs: Any) -> list[AgentBackup]:
@@ -194,35 +272,28 @@ class RcloneBackupAgent(BackupAgent):
         if monotonic() < self._cache_expires:
             return self._cache
 
+        generation = self._generation
         try:
             files = await self._rclone.list_files()
             documents = await self._rclone.read_files(f"*{METADATA_SUFFIX}")
         except RcloneError as err:
             raise self._agent_error("list", err) from err
 
-        names = {file["Name"] for file in files}
-        backups: dict[str, StoredBackup] = {}
-        for raw in documents:
-            try:
-                document = json.loads(raw)
-                backup = AgentBackup.from_dict(document["backup"])
-                archive = document["archive"]
-            except (ValueError, KeyError, TypeError) as err:
-                _LOGGER.warning("Skipping unreadable backup metadata: %r", err)
-                continue
-            if archive not in names:
-                _LOGGER.debug("Skipping %s: metadata without an archive", archive)
-                continue
-            metadata = archive.removesuffix(".tar") + METADATA_SUFFIX
-            backups[backup.backup_id] = StoredBackup(backup, archive, metadata)
+        backups = stored_backups(files, documents)
+        if generation == self._generation:
+            self._cache = backups
+            self._cache_expires = monotonic() + CACHE_TTL
 
-        self._cache = backups
-        self._cache_expires = monotonic() + CACHE_TTL
-
-        if monotonic() >= self._next_sweep:
+        # Not while an upload runs: it may be about to replace something
+        # this listing saw as left over.
+        if monotonic() >= self._next_sweep and not self._rclone.active_transfers:
             self._next_sweep = monotonic() + SWEEP_INTERVAL
             await self._sweep(files)
         return backups
+
+    def _invalidate(self) -> None:
+        self._generation += 1
+        self._cache_expires = 0.0
 
     async def _sweep(self, files: list[dict[str, Any]]) -> None:
         """Delete old files from uploads or deletes that didn't finish."""
@@ -230,9 +301,7 @@ class RcloneBackupAgent(BackupAgent):
         cutoff = dt_util.utcnow() - ORPHAN_AGE
         for file in files:
             name = file["Name"]
-            if _ARCHIVE.fullmatch(name):
-                orphan = name.removesuffix(".tar") + METADATA_SUFFIX not in names
-            elif _METADATA.fullmatch(name):
+            if _METADATA.fullmatch(name):
                 orphan = name.removesuffix(METADATA_SUFFIX) + ".tar" not in names
             else:
                 orphan = _PARTIAL.fullmatch(name) is not None

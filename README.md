@@ -121,11 +121,14 @@ Configure**:
   `.metadata.json` file next to it. Home Assistant lists backups from the metadata
   files.
 - An upload or delete that's cut short (Home Assistant restarting, say) can leave
-  an archive without its metadata file, or the other way round, and some backends
-  leave a `.partial` file. These never show up as backups, so retention would
-  never remove them. Every few hours the integration deletes any it finds that
-  are more than a day old. It only touches files named the way Home Assistant
-  names backups, so keep anything else you like in the folder.
+  a metadata file without its archive, and some backends leave a `.partial`
+  file. These never show up as backups, so retention would never remove them.
+  Every few hours the integration deletes any it finds that are more than a day
+  old. It only touches files named the way Home Assistant names backups, and
+  never an archive, so keep anything else you like in the folder. A backup
+  archive copied in without its metadata file is left alone (and not listed).
+- A backup is only listed if its archive is the size its metadata says, and a
+  download that comes back shorter fails, so a damaged copy isn't restored.
 - Uploads are streamed through `rclone rcat` with the exact size of the backup,
   so nothing is written to local disk first, even for providers that need the size
   before an upload starts.

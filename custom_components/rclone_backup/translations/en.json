@@ -16,7 +16,8 @@
       "no_remotes": "No remotes found in the config.",
       "rclone_unavailable": "rclone isn't available: {error}",
       "remote_not_found": "That remote isn't in the config.",
-      "remote_required": "The config has more than one remote. Enter the one to use."
+      "remote_required": "The config has more than one remote. Enter the one to use.",
+      "transfer_in_progress": "A backup is being uploaded to or downloaded from this location. Try again once it has finished."
     },
     "step": {
       "filen": {
@@ -116,7 +117,7 @@
           "endpoint": "The service's S3 endpoint URL. Leave empty for AWS.",
           "path": "The bucket, then the folder inside it, such as my-bucket/HomeAssistant/Backups. The bucket is created if the key is allowed to.",
           "provider": "Pick Other for a service that isn't listed, or type the name rclone uses for it.",
-          "region": "Leave empty unless the provider asks for one."
+          "region": "For AWS, the region the bucket is in, such as eu-west-2. Empty means us-east-1. Other providers usually need none."
         },
         "sections": {
           "advanced": {
