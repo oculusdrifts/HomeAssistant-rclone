@@ -8,7 +8,7 @@ from uuid import uuid4
 try:
     import probatio as vol
 except ImportError:  # pragma: no cover - Home Assistant before 2026.9
-    import voluptuous as vol
+    import voluptuous as vol  # type: ignore[no-redef]
 
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -30,7 +30,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from . import create_rclone, entry_flags, entry_host_keys
+from . import RcloneConfigEntry, create_rclone, entry_flags, entry_host_keys
 from .binary import RCLONE_VERSION, RcloneBinaryError, async_get_rclone_binary
 from .const import (
     CONF_EXTRA_FLAGS,
@@ -402,7 +402,6 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
             options={CONF_HOST_KEY: "\n".join(host_keys)} if host_keys else {},
         )
 
-    @override
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
@@ -512,7 +511,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> RcloneOptionsFlow:
+    def async_get_options_flow(config_entry: RcloneConfigEntry) -> RcloneOptionsFlow:
         """Return the options flow."""
         return RcloneOptionsFlow()
 

@@ -6,7 +6,7 @@ against rclone's local backend.
 
 import asyncio
 from asyncio.subprocess import DEVNULL, PIPE, Process
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Sequence
 import configparser
 import contextlib
 from datetime import UTC, datetime
@@ -352,7 +352,8 @@ class Rclone:
             if err.returncode == EXIT_DIRECTORY_NOT_FOUND:
                 return []
             raise
-        return json.loads(output)
+        files: list[dict[str, Any]] = json.loads(output)
+        return files
 
     async def read_files(self, pattern: str) -> dict[str, bytes]:
         """Return the name and contents of each file in the backup folder matching a glob.
@@ -525,7 +526,7 @@ class Rclone:
                 RcloneError("rcat", returncode, f"sent {sent} bytes, expected {size}")
             )
 
-    async def download(self, name: str) -> AsyncIterator[bytes]:
+    async def download(self, name: str) -> AsyncGenerator[bytes]:
         """Stream a file from the backup folder.
 
         An error from rclone is raised after the last chunk, so a reader that
@@ -540,7 +541,7 @@ class Rclone:
         finally:
             self.active_transfers -= 1
 
-    async def _download(self, name: str) -> AsyncIterator[bytes]:
+    async def _download(self, name: str) -> AsyncGenerator[bytes]:
         before = self._config_text
         proc = await asyncio.create_subprocess_exec(
             *await self._command("cat", self.remote_path(name)),

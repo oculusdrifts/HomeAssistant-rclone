@@ -84,11 +84,11 @@ async def async_get_config_entry_diagnostics(
         data["rclone_version"] = {"error": redact_urls(err.reason)}
     data["folder"] = await describe_folder(rclone)
     if rclone.last_error is not None:
-        when, err = rclone.last_error
+        when, last = rclone.last_error
         data["last_error"] = {
             "time": datetime.fromtimestamp(when, UTC).isoformat(),
-            "command": err.command,
-            "exit_code": err.returncode,
-            "message": redact_urls(err.reason),
+            "command": last.command,
+            "exit_code": last.returncode,
+            "message": redact_urls(last.reason),
         }
     return data

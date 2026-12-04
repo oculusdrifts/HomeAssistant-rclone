@@ -10,7 +10,18 @@ permissions:
 
 jobs:
   test:
+    name: Tests (Home Assistant ${{ matrix.home-assistant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The release requirements_test.txt pins, with lint, types and coverage.
+          - home-assistant: latest
+            requirements: requirements_test.txt
+          # The oldest release hacs.json allows.
+          - home-assistant: minimum
+            requirements: requirements_test_min.txt
     steps:
       - uses: actions/checkout@v7
 
@@ -30,14 +41,38 @@ jobs:
           unzip -j rclone.zip "rclone-v${version}-linux-amd64/rclone" -d "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - run: pip install -r requirements_test.txt
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: pytest --cov=custom_components/rclone_backup --cov-branch --cov-report=term-missing --cov-report=json
+      - run: pip install -r ${{ matrix.requirements }}
+
+      - name: Check the minimum matches hacs.json
+        if: matrix.home-assistant == 'minimum'
+        run: |
+          python - <<'EOF'
+          import json
+          import sys
+
+          from homeassistant.const import __version__
+
+          wanted = json.load(open("hacs.json"))["homeassistant"]
+          if __version__ != wanted:
+              print(f"::error file=hacs.json::hacs.json says {wanted}, tests run {__version__}")
+              sys.exit(1)
+          EOF
+
+      - if: matrix.home-assistant == 'latest'
+        run: ruff check .
+      - if: matrix.home-assistant == 'latest'
+        run: ruff format --check .
+      - if: matrix.home-assistant == 'latest'
+        run: mypy
+      - if: matrix.home-assistant == 'minimum'
+        run: pytest
+      - if: matrix.home-assistant == 'latest'
+        run: pytest --cov=custom_components/rclone_backup --cov-branch --cov-report=term-missing --cov-report=json
 
       # The quality scale asks for more than 95% in every module, not just
       # overall.
       - name: Check coverage of each module
+        if: matrix.home-assistant == 'latest'
         run: |
           python - <<'EOF'
           import json

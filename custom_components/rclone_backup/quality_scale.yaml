@@ -130,6 +130,4 @@ rules:
   inject-websession:
     status: done
     comment: The rclone download uses Home Assistant's aiohttp session.
-  strict-typing:
-    status: todo
-    comment: mypy isn't run yet.
+  strict-typing: done

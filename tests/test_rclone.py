@@ -350,18 +350,24 @@ async def test_stalled_command_is_stopped(stuck_rclone: Rclone) -> None:
 
 
 async def test_slow_reader_is_not_a_stall(rclone_binary: str, tmp_path: Path) -> None:
+    # Each pause is under the stall timeout but together they're well over
+    # it: only time spent waiting on rclone counts. The timeout leaves room
+    # for rclone to start, which can take most of a second on a busy runner.
     rclone = make_rclone(
-        rclone_binary, tmp_path, str(tmp_path / "remote"), stall_timeout=0.5
+        rclone_binary, tmp_path, str(tmp_path / "remote"), stall_timeout=1.5
     )
-    await rclone.mkdir()
-    data = os.urandom(300_000)
+    (tmp_path / "remote").mkdir()
+    data = os.urandom(200_000)
     (tmp_path / "remote" / "backup.tar").write_bytes(data)
 
     received = b""
+    pauses = 0
     async for chunk in rclone.download("backup.tar"):
         received += chunk
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)
+        pauses += 1
     assert received == data
+    assert pauses * 0.6 > 1.5
 
 
 async def test_extra_args_are_passed(rclone_binary: str, tmp_path: Path) -> None:

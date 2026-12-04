@@ -296,7 +296,12 @@ python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements_test.txt
 pytest
+mypy
 ```
+
+`mypy` checks types in strict mode. CI also runs the tests against the oldest Home
+Assistant release `hacs.json` allows, from `requirements_test_min.txt`; raise both
+together.
 
 ## License
 
