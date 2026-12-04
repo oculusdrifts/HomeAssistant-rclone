@@ -23,7 +23,7 @@
           "rclone_config": "The remote's section from rclone.conf, starting with its [name] line. Include any remotes it builds on, such as the one under a crypt remote.",
           "remote": "Name of the remote to use. Can be left empty if the config has only one."
         },
-        "description": "Set up the remote with `rclone config` on any computer, then print it with `rclone config show <name>` and paste it below.",
+        "description": "Set up the remote with `rclone config` on any computer, then print it with `rclone config show` followed by the remote's name and paste the output below.",
         "sections": {
           "advanced": {
             "data": {
