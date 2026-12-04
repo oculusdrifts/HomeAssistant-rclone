@@ -303,6 +303,11 @@ mypy
 Assistant release `hacs.json` allows, from `requirements_test_min.txt`; raise both
 together.
 
+To release, raise `version` in `manifest.json`, push, then push the tag
+`v<version>`. The Release workflow checks the tag against `manifest.json` and drafts a
+GitHub release. Write its notes with any breaking changes first, since HACS shows
+them, then publish it. Never move a published tag: fix forward with a new version.
+
 ## License
 
 MIT. This project isn't affiliated with rclone or Home Assistant.
