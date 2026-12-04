@@ -1,0 +1,96 @@
+# rclone Backup for Home Assistant
+
+Adds rclone remotes as backup locations in Home Assistant.
+
+[rclone](https://rclone.org) talks to more than 60 kinds of storage: pCloud, Filen,
+Drime, Mega, Koofr, Proton Drive, Google Drive, OneDrive, Dropbox, SFTP, WebDAV,
+S3-compatible services and [many more](https://rclone.org/overview/). With this
+integration, any of them can hold Home Assistant's own backups. A remote shows up
+under **Settings → System → Backups** like any other location, and Home Assistant
+still does the scheduling, encryption, retention and restoring.
+
+> [!NOTE]
+> This is early software. The test suite runs against rclone's local backend;
+> testing against real providers is tracked in the
+> [issues](https://github.com/oculusdrifts/HomeAssistant-rclone/issues).
+
+## Requirements
+
+- Home Assistant 2026.4 or newer.
+- Linux on amd64, arm64 or armv7 if you want the integration to download rclone
+  for you. That covers Home Assistant OS, Supervised, Container and Core installs on
+  normal hardware. Anywhere else, point it at an rclone binary you've installed.
+
+## Installation
+
+### HACS
+
+1. In HACS, open the menu and choose **Custom repositories**.
+2. Add `https://github.com/oculusdrifts/HomeAssistant-rclone` with the type
+   **Integration**.
+3. Install **rclone Backup** and restart Home Assistant.
+
+### Manually
+
+Copy `custom_components/rclone_backup` into the `custom_components` folder of your
+Home Assistant config directory and restart Home Assistant.
+
+## Adding a remote
+
+1. On any computer with rclone installed, run `rclone config` and create the remote.
+   Providers that sign in through a web page (pCloud, Google Drive, OneDrive, Dropbox
+   and so on) need a computer with a browser for this step.
+2. Print the remote's settings with `rclone config show <name>`.
+3. In Home Assistant, go to **Settings → Devices & services → Add integration →
+   rclone Backup**. Paste the output and pick a folder on the remote.
+4. Under **Settings → System → Backups → Backup settings**, tick the new location
+   and set how many copies to keep there.
+
+If the remote is built on another one (`crypt`, `alias`, `union`, `combine`), paste
+the sections for every remote it uses and enter the name of the one to back up to.
+
+Add the integration again for each remote or folder you want as a separate location.
+
+## How it works
+
+- Each backup is two files in the folder you chose: the `.tar` archive and a
+  `.metadata.json` file next to it. Home Assistant lists backups from the metadata
+  files.
+- Uploads are streamed through `rclone rcat` with the exact size of the backup,
+  so nothing is written to local disk first, even for providers that need the size
+  before an upload starts.
+- The first time it's needed, the integration downloads rclone from rclone's GitHub
+  releases, checks it against SHA-256 checksums pinned in the integration, and keeps
+  it in `/config/.cache/rclone_backup`. Home Assistant leaves `.cache` out of its
+  backups, so the binary doesn't end up in every backup.
+- The rclone config is stored in the integration's config entry. A copy is written
+  to `/config/.cache/rclone_backup/config/` (readable only by Home Assistant's user)
+  for rclone to use. When rclone refreshes an OAuth token, the new token is saved
+  back to the config entry.
+
+## Encryption
+
+Home Assistant encrypts backups it sends to other locations with your backup
+encryption key, unless you've turned that off for the location. An rclone `crypt`
+remote works too if you also want file names hidden.
+
+## Restoring on a new installation
+
+Install this integration and add the same remote first, then restore from it under
+**Settings → System → Backups**. You'll need your backup encryption key.
+
+## Development
+
+Tests use [pytest-homeassistant-custom-component](https://github.com/MatthewFlamm/pytest-homeassistant-custom-component)
+and run the real rclone against its local backend, so rclone has to be on `PATH`.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements_test.txt
+pytest
+```
+
+## License
+
+MIT. This project isn't affiliated with rclone or Home Assistant.
