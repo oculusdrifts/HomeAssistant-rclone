@@ -10,12 +10,15 @@ from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 import configparser
 import contextlib
 from datetime import UTC, datetime
+import fnmatch
 import functools
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 import time
 from typing import Any
 
@@ -39,14 +42,15 @@ FAIL_FAST_ARGS = ("--contimeout", "20s", "--low-level-retries", "3")
 # Metadata files are a few KB. Anything bigger matching the pattern isn't
 # ours, and reading it would only use memory.
 MAX_METADATA_SIZE = "1M"
+# rclone copies a source that's a file, not a folder, whatever the filters
+# say. This caps what reading the metadata can fetch if the folder is
+# replaced by a large file.
+MAX_METADATA_TOTAL = "64M"
 
 # https://rclone.org/docs/#exit-code
 EXIT_DIRECTORY_NOT_FOUND = 3
 EXIT_FILE_NOT_FOUND = 4
 
-# ASCII record separator. JSON can't contain it unescaped, so splitting the
-# output of `rclone cat` on it is safe.
-_SEPARATOR = "\x1e"
 
 # Strips "2026/12/04 10:00:00 ERROR : " style prefixes from rclone's log lines.
 _LOG_PREFIX = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (?:[A-Z]+ ?: )?")
@@ -216,10 +220,7 @@ class Rclone:
         self._stall_timeout = stall_timeout
         self._extra_args = list(extra_args)
         self._config_text: str | None = None
-        # Short commands run one at a time, so two of them never refresh an
-        # OAuth token at once: some providers (Box) take each refresh token
-        # only once, and the run that loses is turned down.
-        self._lock = asyncio.Lock()
+        self._shared = _Shared()
         # Uploads and downloads running now.
         self.active_transfers = 0
         # Backup agent operations running now, from first call to last: an
@@ -245,9 +246,17 @@ class Rclone:
             stall_timeout=self._stall_timeout,
             extra_args=extra_args,
         )
-        other._lock = self._lock
+        other._shared = self._shared
         other._config_text = self._config_text
         return other
+
+    def retire(self) -> None:
+        """Stop handing on config changes, because the config entry unloaded.
+
+        A transfer started before a reload keeps running on this wrapper, and
+        its readback mustn't store a config over one saved since.
+        """
+        self._shared.retired = True
 
     @contextlib.contextmanager
     def in_use(self) -> Iterator[None]:
@@ -323,35 +332,61 @@ class Rclone:
             raise
         return json.loads(output)
 
-    async def read_files(self, pattern: str) -> list[bytes]:
-        """Return the contents of each file in the backup folder matching a glob.
+    async def read_files(self, pattern: str) -> dict[str, bytes]:
+        """Return the name and contents of each file in the backup folder matching a glob.
 
         This is a single rclone call however many files match, which matters
-        for backends that log in on every run.
+        for backends that log in on every run. The files are copied to a
+        temporary folder, so each one keeps its name.
         """
-        try:
-            output = await self._run(
-                "cat",
-                "--max-depth",
-                "1",
-                "--include",
-                pattern,
-                "--max-size",
-                MAX_METADATA_SIZE,
-                "--separator",
-                _SEPARATOR,
-                self.remote_path(),
+        loop = asyncio.get_running_loop()
+        folder = Path(
+            await loop.run_in_executor(
+                None, functools.partial(tempfile.mkdtemp, prefix="rclone_backup_")
             )
-        except RcloneError as err:
-            if err.returncode == EXIT_DIRECTORY_NOT_FOUND:
-                return []
-            if not err.output.strip() or err.credentials_rejected:
-                raise
-            # rclone carries on past a file it can't read (one moved to
-            # archive storage, say), so keep the ones it did read.
-            _LOGGER.warning("Could not read every %s file: %s", pattern, err.reason)
-            output = err.output
-        return [part for part in output.split(_SEPARATOR.encode()) if part.strip()]
+        )
+        read = functools.partial(_read_folder, folder, pattern)
+        try:
+            try:
+                await self._run(
+                    "copy",
+                    "--max-depth",
+                    "1",
+                    "--include",
+                    pattern,
+                    "--max-size",
+                    MAX_METADATA_SIZE,
+                    "--max-transfer",
+                    MAX_METADATA_TOTAL,
+                    # One pass: a file it can't read fails the same way again.
+                    "--retries",
+                    "1",
+                    "--use-server-modtime",
+                    self.remote_path(),
+                    str(folder),
+                )
+            except RcloneError as err:
+                if err.returncode == EXIT_DIRECTORY_NOT_FOUND:
+                    return {}
+                files = await loop.run_in_executor(None, read)
+                if not files or err.credentials_rejected:
+                    raise
+                # rclone carries on past a file it can't read (one moved to
+                # archive storage, say), so keep the ones it did read.
+                _LOGGER.warning("Could not read every %s file: %s", pattern, err.reason)
+                return files
+            files = await loop.run_in_executor(None, read)
+        finally:
+            await loop.run_in_executor(
+                None, functools.partial(shutil.rmtree, folder, ignore_errors=True)
+            )
+        if files is None:
+            raise self._failed(
+                RcloneError(
+                    "copy", None, f"{self.remote_path()} is a file, not a folder"
+                )
+            )
+        return files
 
     async def write_file(self, name: str, data: bytes) -> None:
         """Write a small file to the backup folder."""
@@ -562,7 +597,7 @@ class Rclone:
         return err
 
     async def _run(self, *args: str, stdin: bytes | None = None) -> bytes:
-        async with self._lock:
+        async with self._shared.run_lock:
             before = self._config_text
             try:
                 return await self._run_once(args, stdin, before)
@@ -603,16 +638,47 @@ class Rclone:
         # Hand the new copy on so it can be stored with the config entry.
         loop = asyncio.get_running_loop()
         read = functools.partial(self._config_file.read_text, encoding="utf-8")
-        try:
-            text = await loop.run_in_executor(None, read)
-        except OSError as err:
-            _LOGGER.debug("Could not read back %s: %s", self._config_file, err)
-            return
-        if text == self._config_text:
-            return
-        self._config_text = text
-        if self._on_config_change is not None:
-            self._on_config_change(text)
+        async with self._shared.readback_lock:
+            try:
+                text = await loop.run_in_executor(None, read)
+            except OSError as err:
+                _LOGGER.debug("Could not read back %s: %s", self._config_file, err)
+                return
+            if text == self._config_text:
+                return
+            self._config_text = text
+            if self._on_config_change is not None and not self._shared.retired:
+                self._on_config_change(text)
+
+
+class _Shared:
+    """What every wrapper of one config file shares."""
+
+    def __init__(self) -> None:
+        # Short commands run one at a time, so two of them never refresh an
+        # OAuth token at once: some providers (Box) take each refresh token
+        # only once, and the run that loses is turned down.
+        self.run_lock = asyncio.Lock()
+        # Readbacks run one at a time too. Two that overlapped could finish
+        # in the wrong order and leave the older token stored.
+        self.readback_lock = asyncio.Lock()
+        self.retired = False
+
+
+def _read_folder(folder: Path, pattern: str) -> dict[str, bytes] | None:
+    """Return the files copied to a folder that match the pattern.
+
+    Returns None if there's another file, which only happens when the
+    source was a file rather than a folder.
+    """
+    files: dict[str, bytes] = {}
+    for path in folder.iterdir():
+        if fnmatch.fnmatchcase(path.name, pattern):
+            files[path.name] = path.read_bytes()
+        # rclone writes to a temporary name first, and removes it on failure.
+        elif not path.name.endswith(".partial"):
+            return None
+    return files
 
 
 async def _stop(proc: Process) -> None:

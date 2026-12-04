@@ -1,6 +1,6 @@
 """Backup platform for the rclone Backup integration."""
 
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -117,39 +117,36 @@ class StoredBackup:
 
 
 def stored_backups(
-    files: list[dict[str, Any]], documents: list[bytes]
+    files: list[dict[str, Any]], documents: Mapping[str, bytes]
 ) -> dict[str, StoredBackup]:
-    """Match metadata documents to the archives in the folder.
+    """Match metadata documents, by file name, to the archives in the folder.
 
-    A document only counts if it names an archive that has a metadata file
-    of the same name next to it and the size the backup should have.
-    Anything else (a damaged or hand-edited file) is skipped, so it can't
-    point a restore or a delete at another file, or break the list. Where
-    more than one complete copy of a backup is left, the newest is used.
+    A document in "<base>.metadata.json" only counts if it names
+    "<base>.tar", that archive is there, and it's the size the backup
+    should have. Anything else (a damaged file, or one copied in by hand) is
+    skipped, so it can't point a restore or a delete at another file, or
+    break the list. Where more than one complete copy of a backup is left,
+    the newest is used.
     """
     sizes = {file["Name"]: file.get("Size", -1) for file in files}
     times = {file["Name"]: file.get("ModTime") or "" for file in files}
     copies: dict[str, list[StoredBackup]] = {}
-    claimed: dict[str, int] = {}
-    for raw in documents:
+    for metadata, raw in documents.items():
+        if not metadata.endswith(METADATA_SUFFIX):
+            continue
+        archive = metadata.removesuffix(METADATA_SUFFIX) + ".tar"
         try:
             document = json.loads(raw)
-            archive = document["archive"]
             backup = AgentBackup.from_dict(document["backup"])
-            if not isinstance(archive, str) or not isinstance(
-                backup.extra_metadata, dict
-            ):
+            if not isinstance(backup.extra_metadata, dict):
                 raise TypeError("unexpected value types")
         except (ValueError, KeyError, TypeError, AttributeError) as err:
-            _LOGGER.warning("Skipping unreadable backup metadata: %r", err)
+            _LOGGER.warning("Skipping unreadable backup metadata %s: %r", metadata, err)
             continue
-        metadata = archive.removesuffix(".tar") + METADATA_SUFFIX
-        if (
-            not archive.endswith(".tar")
-            or "/" in archive
-            or archive not in sizes
-            or metadata not in sizes
-        ):
+        if document.get("archive") != archive:
+            _LOGGER.warning("Skipping %s: it doesn't name %s", metadata, archive)
+            continue
+        if archive not in sizes or metadata not in sizes:
             _LOGGER.debug("Skipping %s: no archive and metadata pair", archive)
             continue
         # -1 is a backend that can't tell the size.
@@ -161,7 +158,6 @@ def stored_backups(
                 backup.size,
             )
             continue
-        claimed[archive] = claimed.get(archive, 0) + 1
         copies.setdefault(backup.backup_id, []).append(
             StoredBackup(backup, archive, metadata)
         )
@@ -172,17 +168,9 @@ def stored_backups(
 
     found: dict[str, StoredBackup] = {}
     for backup_id, candidates in copies.items():
-        usable = sorted(
-            (stored for stored in candidates if claimed[stored.archive] == 1),
-            key=age,
-            reverse=True,
-        )
-        if usable:
-            newest, *older = usable
-            others = tuple(
-                name for old in older for name in (old.archive, old.metadata)
-            )
-            found[backup_id] = replace(newest, others=others)
+        newest, *older = sorted(candidates, key=age, reverse=True)
+        others = tuple(name for old in older for name in (old.archive, old.metadata))
+        found[backup_id] = replace(newest, others=others)
     return found
 
 

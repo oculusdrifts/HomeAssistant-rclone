@@ -337,24 +337,36 @@ async def test_stored_backups_checks_each_document() -> None:
         ("short.tar", 2),
         ("short.metadata.json", 100),
         ("nometa.tar", 3),
+        ("up.metadata.json", 100),
+        ("sub.metadata.json", 100),
+        ("meta.metadata.json", 100),
+        ("bad.tar", 3),
+        ("bad.metadata.json", 100),
+        ("five.metadata.json", 100),
         ("unknown.tar", -1),
         ("unknown.metadata.json", 100),
     )
-    documents = [
-        document(backup, "a.tar"),
+    documents = {
+        "a.metadata.json": document(backup, "a.tar"),
         # Smaller than the backup: a damaged copy.
-        document(backup, "short.tar", backup_id="short"),
-        # The archive's own metadata file isn't there.
-        document(backup, "nometa.tar", backup_id="nometa"),
-        # Pointing outside the folder, or at a file that isn't an archive.
-        document(backup, "../a.tar", backup_id="up"),
-        document(backup, "sub/a.tar", backup_id="sub"),
-        document(backup, "a.metadata.json", backup_id="meta"),
-        document(backup, "a.tar", backup_id="bad", extra_metadata="x"),
-        json.dumps({"version": 1, "archive": 5, "backup": backup.as_dict()}).encode(),
+        "short.metadata.json": document(backup, "short.tar", backup_id="short"),
+        # Written after the listing, so it isn't in it.
+        "nometa.metadata.json": document(backup, "nometa.tar", backup_id="nometa"),
+        # Naming an archive other than its own: outside the folder, in a
+        # subfolder, or a file that isn't an archive.
+        "up.metadata.json": document(backup, "../a.tar", backup_id="up"),
+        "sub.metadata.json": document(backup, "sub/a.tar", backup_id="sub"),
+        "meta.metadata.json": document(backup, "a.metadata.json", backup_id="meta"),
+        "bad.metadata.json": document(
+            backup, "bad.tar", backup_id="bad", extra_metadata="x"
+        ),
+        "five.metadata.json": json.dumps(
+            {"version": 1, "archive": 5, "backup": backup.as_dict()}
+        ).encode(),
+        "other.txt": document(backup, "a.tar", backup_id="txt"),
         # A backend that doesn't report sizes.
-        document(backup, "unknown.tar", backup_id="unknown"),
-    ]
+        "unknown.metadata.json": document(backup, "unknown.tar", backup_id="unknown"),
+    }
 
     found = stored_backups(files, documents)
 
@@ -363,13 +375,20 @@ async def test_stored_backups_checks_each_document() -> None:
     assert found["abc123"].metadata == "a.metadata.json"
 
 
-async def test_stored_backups_drops_shared_archive() -> None:
-    # Two backups naming one archive: deleting either would remove the other's.
+async def test_stored_backups_ignores_metadata_naming_another_archive() -> None:
+    # A metadata file copied in from elsewhere names an archive that has its
+    # own: it mustn't list that archive twice, or hide the real backup.
     backup = make_backup(3)
-    files = listing(("a.tar", 3), ("a.metadata.json", 100))
-    documents = [document(backup, "a.tar"), document(backup, "a.tar", backup_id="x")]
+    files = listing(("a.tar", 3), ("a.metadata.json", 100), ("b.metadata.json", 100))
+    documents = {
+        "a.metadata.json": document(backup, "a.tar"),
+        "b.metadata.json": document(backup, "a.tar", backup_id="x"),
+    }
 
-    assert stored_backups(files, documents) == {}
+    found = stored_backups(files, documents)
+
+    assert list(found) == ["abc123"]
+    assert found["abc123"].others == ()
 
 
 @pytest.mark.usefixtures("setup_entry")
@@ -703,6 +722,28 @@ async def test_upload_leaves_a_file_with_its_name_alone(
     assert (remote_dir / archive).read_bytes() == b"put here by hand"
 
 
+@pytest.mark.usefixtures("setup_entry")
+async def test_copied_metadata_file_is_ignored(
+    hass: HomeAssistant, remote_dir: Path
+) -> None:
+    agent = await get_agent(hass)
+    data = b"x" * 50_000
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    _, metadata = backup_filenames(backup)
+    # As if copied in from another folder, naming this folder's archive.
+    stray = "Other_2026-12-01_05.00_00000000.metadata.json"
+    (remote_dir / stray).write_bytes((remote_dir / metadata).read_bytes())
+    agent._invalidate()
+
+    assert await agent.async_list_backups() == [backup]
+
+    await agent.async_delete_backup(backup.backup_id)
+    assert sorted(path.name for path in remote_dir.iterdir()) == [stray]
+
+
 async def test_stored_backups_prefers_the_newest_copy() -> None:
     # A replaced copy whose files couldn't be deleted: both are complete.
     backup = make_backup(3)
@@ -716,13 +757,16 @@ async def test_stored_backups_prefers_the_newest_copy() -> None:
             "ModTime": "2026-12-02T05:00:00Z",
         },
     ]
-    documents = [document(backup, "a.0a1b2c3d.tar"), document(backup, "a.tar")]
+    documents = {
+        "a.0a1b2c3d.metadata.json": document(backup, "a.0a1b2c3d.tar"),
+        "a.metadata.json": document(backup, "a.tar"),
+    }
 
     found = stored_backups(files, documents)
 
     assert found["abc123"].archive == "a.0a1b2c3d.tar"
     assert found["abc123"].others == ("a.tar", "a.metadata.json")
-    assert stored_backups(files, documents[::-1]) == found
+    assert stored_backups(files, dict(reversed(documents.items()))) == found
 
 
 @pytest.mark.usefixtures("setup_entry")

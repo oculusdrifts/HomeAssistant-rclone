@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import AsyncIterator
 import os
 from pathlib import Path
+import tempfile
+import threading
 import time
 
 import pytest
@@ -178,7 +180,12 @@ async def test_download_closed_early(rclone_binary: str, tmp_path: Path) -> None
     assert rclone.active_transfers == 0
 
 
-async def test_files_round_trip(rclone_binary: str, tmp_path: Path) -> None:
+async def test_files_round_trip(
+    rclone_binary: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
     await rclone.mkdir()
 
@@ -188,18 +195,24 @@ async def test_files_round_trip(rclone_binary: str, tmp_path: Path) -> None:
 
     names = sorted(file["Name"] for file in await rclone.list_files())
     assert names == ["one.metadata.json", "other.txt", "two.metadata.json"]
-    contents = sorted(await rclone.read_files("*.metadata.json"))
-    assert contents == [b'{"n": 1}', b'{"n": 2}']
+    assert await rclone.read_files("*.metadata.json") == {
+        "one.metadata.json": b'{"n": 1}',
+        "two.metadata.json": b'{"n": 2}',
+    }
 
     await rclone.delete_file("one.metadata.json")
-    assert await rclone.read_files("*.metadata.json") == [b'{"n": 2}']
+    assert await rclone.read_files("*.metadata.json") == {
+        "two.metadata.json": b'{"n": 2}'
+    }
+    # The temporary copies are gone.
+    assert list(scratch.iterdir()) == []
 
 
 async def test_missing_folder_lists_empty(rclone_binary: str, tmp_path: Path) -> None:
     rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "nowhere"))
 
     assert await rclone.list_files() == []
-    assert await rclone.read_files("*.metadata.json") == []
+    assert await rclone.read_files("*.metadata.json") == {}
 
 
 async def test_delete_missing_file(rclone_binary: str, tmp_path: Path) -> None:
@@ -238,6 +251,64 @@ async def test_config_change_reported(rclone_binary: str, tmp_path: Path) -> Non
     await rclone.list_files()
 
     assert changes == [updated]
+
+
+async def test_readbacks_reach_the_entry_in_order(tmp_path: Path) -> None:
+    # Two readbacks overlap: the first has read the file when rclone saves
+    # a newer token, and the second reads that before the first hands on.
+    changes: list[str] = []
+    rclone = Rclone(
+        "rclone", tmp_path / "rclone.conf", "r", "x", on_config_change=changes.append
+    )
+    loop = asyncio.get_running_loop()
+    first_read = asyncio.Event()
+    release = threading.Event()
+    contents = ["older"]
+    reads = 0
+
+    class SlowFile:
+        def read_text(self, encoding: str) -> str:
+            nonlocal reads
+            reads += 1
+            text = contents[0]
+            if reads == 1:
+                loop.call_soon_threadsafe(first_read.set)
+                release.wait(5)
+            return text
+
+    rclone._config_file = SlowFile()  # type: ignore[assignment]
+    first = asyncio.create_task(rclone._check_config())
+    await first_read.wait()
+    contents[0] = "newer"
+    second = asyncio.create_task(rclone._check_config())
+    await asyncio.sleep(0.1)
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert changes == ["older", "newer"]
+
+
+async def test_retired_wrapper_hands_on_nothing(
+    rclone_binary: str, tmp_path: Path
+) -> None:
+    changes: list[str] = []
+    rclone = make_rclone(
+        rclone_binary,
+        tmp_path,
+        str(tmp_path / "remote"),
+        on_config_change=changes.append,
+    )
+    checker = rclone.with_extra_args(["--checkers", "2"])
+    rclone.retire()
+
+    updated = "[local]\ntype = local\nnounc = true\n"
+    (tmp_path / "rclone.conf").write_text(updated, encoding="utf-8")
+    await rclone.list_files()
+    await checker.list_files()
+
+    assert changes == []
+    # It still runs with the config on disk.
+    assert rclone.config_text == updated
     assert rclone.config_text == updated
 
 
@@ -465,24 +536,32 @@ async def test_read_files_skips_large_files(rclone_binary: str, tmp_path: Path) 
     await rclone.write_file("small.metadata.json", b"{}")
     (tmp_path / "remote" / "big.metadata.json").write_bytes(b"x" * 2_000_000)
 
-    assert await rclone.read_files("*.metadata.json") == [b"{}"]
+    assert await rclone.read_files("*.metadata.json") == {"small.metadata.json": b"{}"}
 
 
 @pytest.mark.parametrize(
     ("stderr", "expected"),
     [
-        # One file couldn't be read: the others are still returned.
-        ("ERROR : b.metadata.json: object is in archive storage", [b"one", b"two"]),
+        # One file couldn't be read: the others are still returned, but not
+        # the one rclone was part way through writing.
+        (
+            "ERROR : c.metadata.json: object is in archive storage",
+            {"a.metadata.json": b"one", "b.metadata.json": b"two"},
+        ),
         # Rejected credentials are never papered over.
         ("ERROR : list failed: 401 Unauthorized", None),
     ],
 )
 async def test_read_files_partial_output(
-    tmp_path: Path, stderr: str, expected: list[bytes] | None
+    tmp_path: Path, stderr: str, expected: dict[str, bytes] | None
 ) -> None:
-    sep = rclone_module._SEPARATOR
     rclone, _ = fake_rclone(
-        tmp_path, f"printf 'one{sep}two{sep}'; echo '{stderr}' >&2; exit 1"
+        tmp_path,
+        "for dest; do :; done\n"
+        'printf one > "$dest/a.metadata.json"\n'
+        'printf two > "$dest/b.metadata.json"\n'
+        'printf three > "$dest/c.metadata.json.0a1b2c3d.partial"\n'
+        f"echo '{stderr}' >&2; exit 1",
     )
 
     if expected is None:
@@ -490,6 +569,16 @@ async def test_read_files_partial_output(
             await rclone.read_files("*.metadata.json")
     else:
         assert await rclone.read_files("*.metadata.json") == expected
+
+
+async def test_read_files_folder_is_a_file(rclone_binary: str, tmp_path: Path) -> None:
+    # rclone copies a file source whatever the filters, so this must fail
+    # rather than list nothing.
+    (tmp_path / "remote").write_bytes(b"x" * 2_000_000)
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+
+    with pytest.raises(RcloneError, match="is a file, not a folder"):
+        await rclone.read_files("*.metadata.json")
 
 
 async def test_read_files_error_without_output(tmp_path: Path) -> None:

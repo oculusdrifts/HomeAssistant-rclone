@@ -148,6 +148,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
 
 async def async_unload_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bool:
     """Unload a config entry."""
+    entry.runtime_data.retire()
     return True
 
 

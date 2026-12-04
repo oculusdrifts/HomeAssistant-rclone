@@ -97,6 +97,20 @@ async def test_refreshed_config_is_stored(
     assert setup_entry.data[CONF_RCLONE_CONFIG] == updated
 
 
+async def test_unloaded_location_stores_nothing(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, config_dir: Path
+) -> None:
+    # A transfer still running on the wrapper from before an unload.
+    rclone = setup_entry.runtime_data
+    stored = setup_entry.data[CONF_RCLONE_CONFIG]
+    assert await hass.config_entries.async_unload(setup_entry.entry_id)
+
+    config_copy(config_dir, setup_entry).write_text(stored + "nounc = true\n")
+    await rclone.list_files()
+
+    assert setup_entry.data[CONF_RCLONE_CONFIG] == stored
+
+
 async def test_retry_when_remote_unreachable(
     hass: HomeAssistant, config_entry: MockConfigEntry, remote_dir: Path
 ) -> None:

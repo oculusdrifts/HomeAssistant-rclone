@@ -146,8 +146,10 @@ Configure**:
 ## How it works
 
 - Each backup is two files in the folder you chose: the `.tar` archive and a
-  `.metadata.json` file next to it. Home Assistant lists backups from the metadata
-  files.
+  `.metadata.json` file of the same name next to it. Home Assistant lists backups
+  from the metadata files. Each one only counts for the archive with its own name,
+  so a metadata file copied in from elsewhere can't point at another backup's
+  archive.
 - An upload never writes over a file that's already in the folder: on some
   backends (SFTP, pCloud) a failed upload would take that file with it. If the
   name is taken (the same backup sent again, or a file copied in by hand), the
