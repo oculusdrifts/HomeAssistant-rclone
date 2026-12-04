@@ -231,6 +231,15 @@ Install this integration and add the same remote first, then restore from it und
   couldn't download rclone itself. The entry shows rclone's error. A server that
   stops answering after many attempts may have blocked Home Assistant's address
   (fail2ban and similar); unblock it there. It retries on its own.
+- **An SFTP location works, then times out for a few minutes.** Each rclone
+  command is a separate SSH login, so adding a location or making a backup
+  opens several SSH connections within a minute or two. Intrusion prevention on
+  your own router can take that for an SSH scan and block it for a few minutes:
+  Suricata's "ET SCAN Potential SSH Scan OUTBOUND" rule, used by UniFi,
+  pfSense and OPNsense among others, fires at about five connections in two
+  minutes. Look for Home Assistant in the router's threat log and add an
+  exception for it and the server. SSH rate limits on the server itself
+  (fail2ban, CSF, `ufw limit`) do the same.
 - **Setup failed and isn't retried.** Something only you can change: there's no
   rclone download for this machine, the **rclone binary** set under Advanced
   isn't a program, or rclone doesn't know a backend in the config or one of the
