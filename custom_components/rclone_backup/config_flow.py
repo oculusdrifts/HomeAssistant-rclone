@@ -7,7 +7,7 @@ from uuid import uuid4
 
 try:
     import probatio as vol
-except ImportError:  # Home Assistant before 2026.9
+except ImportError:  # pragma: no cover - Home Assistant before 2026.9
     import voluptuous as vol
 
 from homeassistant.config_entries import (

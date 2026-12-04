@@ -19,11 +19,13 @@ from custom_components.rclone_backup.const import (
     SECTION_ADVANCED,
 )
 from custom_components.rclone_backup.guided import (
+    BUILDERS,
     GuidedError,
     read_token,
     remote_name,
     to_config,
 )
+from custom_components.rclone_backup.rclone import RcloneError
 
 from .conftest import WebDav
 
@@ -45,6 +47,16 @@ async def run_step(
     )
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == step
+    return await again(hass, result, user_input, rclone_binary)
+
+
+async def again(
+    hass: HomeAssistant,
+    result: dict[str, Any],
+    user_input: dict[str, Any],
+    rclone_binary: str,
+) -> dict[str, Any]:
+    """Submit the same form again, with new values."""
     return await hass.config_entries.flow.async_configure(
         result["flow_id"],
         {**user_input, SECTION_ADVANCED: {CONF_RCLONE_PATH: rclone_binary}},
@@ -88,9 +100,7 @@ async def test_webdav(hass: HomeAssistant, webdav: WebDav, rclone_binary: str) -
     assert result["errors"] == {"base": "cannot_connect"}
     assert "401" in result["description_placeholders"]["error"]
 
-    result = await run_step(
-        hass, "webdav", {**form, "password": "right"}, rclone_binary
-    )
+    result = await again(hass, result, {**form, "password": "right"}, rclone_binary)
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -123,14 +133,32 @@ async def test_sftp(
     assert (root / "Backups").is_dir()
 
 
-async def test_sftp_needs_password_or_key(
-    hass: HomeAssistant, rclone_binary: str
+async def test_sftp_form_errors(
+    hass: HomeAssistant,
+    sftp_server: tuple[str, Path],
+    rclone_binary: str,
+    tmp_path: Path,
 ) -> None:
-    form = {"host": "nas", "port": 22, "username": "u", CONF_PATH: "Backups"}
+    address, _ = sftp_server
+    host, port = address.split(":")
+    form = {"host": host, "port": int(port), "username": "u", CONF_PATH: "Backups"}
 
-    result = await run_step(hass, "sftp", form, rclone_binary)
+    result = await run_step(hass, "sftp", form, str(tmp_path / "missing"))
+    assert result["errors"] == {"base": "rclone_unavailable"}
 
+    result = await again(hass, result, form, rclone_binary)
     assert result["errors"] == {"base": "credentials_required"}
+
+    def obscure_fails(*args: Any) -> None:
+        raise RcloneError("obscure", 1, "ERROR : obscure failed")
+
+    with patch.dict(BUILDERS, {"sftp": obscure_fails}):
+        result = await again(hass, result, {**form, "password": "x"}, rclone_binary)
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    result = await again(hass, result, {**form, "password": "right"}, rclone_binary)
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def test_sftp_key_is_one_line(hass: HomeAssistant, rclone_binary: str) -> None:
@@ -177,12 +205,23 @@ async def test_s3(
     assert (root / "bucket").is_dir()
 
 
-async def test_webdav_url_checked(hass: HomeAssistant, rclone_binary: str) -> None:
-    form = {"url": "nas.local/dav", "vendor": "other", CONF_PATH: "Backups"}
+async def test_webdav_url_checked(
+    hass: HomeAssistant, webdav: WebDav, rclone_binary: str
+) -> None:
+    form = {
+        "url": "nas.local/dav",
+        "vendor": "other",
+        "username": "u",
+        "password": "right",
+        CONF_PATH: "Backups",
+    }
 
     result = await run_step(hass, "webdav", form, rclone_binary)
-
     assert result["errors"] == {"url": "invalid_url"}
+
+    result = await again(hass, result, {**form, "url": webdav.url}, rclone_binary)
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 @pytest.mark.parametrize(
@@ -212,8 +251,16 @@ async def test_token_refused(hass: HomeAssistant, rclone_binary: str) -> None:
     form = {"provider": "box", "token": "nope", CONF_PATH: "Backups"}
 
     result = await run_step(hass, "token", form, rclone_binary)
-
     assert result["errors"] == {"token": "invalid_token"}
+
+    with patch(
+        "custom_components.rclone_backup.config_flow.async_check_remote",
+        side_effect=lambda hass, text, *args: text,
+    ):
+        result = await again(
+            hass, result, {**form, "token": AUTHORIZE_OUTPUT}, rclone_binary
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def test_filen(hass: HomeAssistant, rclone_binary: str) -> None:

@@ -1,15 +1,23 @@
 """Tests for setting up and removing config entries."""
 
+import os
 from pathlib import Path
+import time
 from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.rclone_backup.binary import RcloneBinaryError
-from custom_components.rclone_backup.const import CONF_RCLONE_CONFIG, DOMAIN
+from custom_components.rclone_backup.const import (
+    CONF_PATH,
+    CONF_RCLONE_CONFIG,
+    DOMAIN,
+)
 
+from .conftest import LOCAL_CONFIG
 from .test_rclone import NEW_TOKEN, OLD_TOKEN
 
 
@@ -31,6 +39,51 @@ async def test_setup_and_remove(
     assert await hass.config_entries.async_remove(setup_entry.entry_id)
     await hass.async_block_till_done()
     assert not copy.exists()
+    # It was the last location, so rclone's own files go too.
+    assert not (config_dir / ".cache" / DOMAIN).exists()
+
+
+async def test_remove_one_of_two(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    config_dir: Path,
+    tmp_path: Path,
+) -> None:
+    other = MockConfigEntry(
+        domain=DOMAIN, data={**setup_entry.data, CONF_PATH: str(tmp_path / "b")}
+    )
+    other.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(other.entry_id)
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_remove(setup_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert not config_copy(config_dir, setup_entry).exists()
+    assert config_copy(config_dir, other).exists()
+
+
+async def test_stale_flow_configs_removed(
+    hass: HomeAssistant, config_entry: MockConfigEntry, config_dir: Path
+) -> None:
+    directory = config_dir / ".cache" / DOMAIN / "config"
+    directory.mkdir(parents=True)
+    stale, current = directory / "flow-a.conf", directory / "flow-b.conf"
+    stale.write_text(LEFTOVER)
+    current.write_text(LEFTOVER)
+    two_hours_ago = time.time() - 7200
+    os.utime(stale, (two_hours_ago, two_hours_ago))
+    config_entry.add_to_hass(hass)
+
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert not stale.exists()
+    # Possibly a check that's running now.
+    assert current.exists()
+
+
+LEFTOVER = "[x]\ntype = local\n"
 
 
 async def test_refreshed_config_is_stored(
@@ -65,12 +118,68 @@ async def test_retry_when_binary_unavailable(
 
     with patch(
         "custom_components.rclone_backup.async_get_rclone_binary",
-        side_effect=RcloneBinaryError("offline"),
+        side_effect=RcloneBinaryError("offline", permanent=False),
     ):
         await hass.config_entries.async_setup(config_entry.entry_id)
         await hass.async_block_till_done()
 
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert config_entry.reason == "rclone isn't available: offline"
+
+
+async def test_error_when_no_rclone_for_this_machine(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    config_entry.add_to_hass(hass)
+
+    with patch(
+        "custom_components.rclone_backup.async_get_rclone_binary",
+        side_effect=RcloneBinaryError("No rclone download for the mips architecture"),
+    ):
+        await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    # Retrying won't help, so it isn't retried.
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert "mips" in config_entry.reason
+    issue = ir.async_get(hass).async_get_issue(
+        DOMAIN, f"setup_failed_{config_entry.entry_id}"
+    )
+    assert issue is not None
+
+    # Removing the location removes its issue.
+    assert await hass.config_entries.async_remove(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue.issue_id) is None
+
+
+async def test_error_when_backend_unknown(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={**config_entry.data, CONF_RCLONE_CONFIG: "[local]\ntype = nope\n"},
+    )
+
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    assert "Reconfigure" in config_entry.reason
+    issue_id = f"setup_failed_{config_entry.entry_id}"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert "nope" in issue.translation_placeholders["error"]
+
+    # Fixed: the issue goes once the location starts.
+    hass.config_entries.async_update_entry(
+        config_entry, data={**config_entry.data, CONF_RCLONE_CONFIG: LOCAL_CONFIG}
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_newer_token_on_disk_is_kept(

@@ -20,6 +20,7 @@ from custom_components.rclone_backup.const import (
     DOMAIN,
 )
 from custom_components.rclone_backup.diagnostics import (
+    async_get_config_entry_diagnostics,
     describe_config,
     redact_urls,
 )
@@ -109,3 +110,40 @@ async def test_diagnostics(
 )
 async def test_redact_urls(text: str, expected: str) -> None:
     assert redact_urls(text) == expected
+
+
+async def test_describe_config_unreadable() -> None:
+    assert describe_config("not a config") == {"error": "MissingSectionHeaderError"}
+
+
+async def test_diagnostics_not_loaded(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    config_entry.add_to_hass(hass)
+
+    result = await async_get_config_entry_diagnostics(hass, config_entry)
+
+    assert result["state"] == "not_loaded"
+    assert "folder" not in result
+
+
+async def test_diagnostics_when_rclone_fails(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    setup_entry: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await async_setup_component(hass, "diagnostics", {})
+
+    async def fail(*args: object) -> None:
+        raise RcloneError("lsjson", 1, 'Get "https://dav.example.com/s/t0ken/": 500')
+
+    monkeypatch.setattr(setup_entry.runtime_data, "version", fail)
+    monkeypatch.setattr(setup_entry.runtime_data, "list_files", fail)
+
+    result = await get_diagnostics_for_config_entry(hass, hass_client, setup_entry)
+
+    expected = {"error": 'Get "https://dav.example.com/...": 500'}
+    assert result["rclone_version"] == expected
+    assert result["folder"] == expected
+    assert "last_error" not in result

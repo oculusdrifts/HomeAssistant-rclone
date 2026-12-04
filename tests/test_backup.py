@@ -22,6 +22,7 @@ from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 from custom_components.rclone_backup.backup import (
     RcloneBackupAgent,
     async_get_backup_agents,
+    async_register_backup_agents_listener,
     backup_filenames,
     stored_backups,
 )
@@ -30,8 +31,10 @@ from custom_components.rclone_backup.const import (
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
     CONF_REMOTE,
+    DATA_BACKUP_AGENT_LISTENERS,
     DOMAIN,
 )
+from custom_components.rclone_backup.rclone import RcloneError
 
 from .conftest import WebDav
 
@@ -457,3 +460,104 @@ async def test_download_closed_early(hass: HomeAssistant) -> None:
     await stream.aclose()
 
     assert agent._rclone.active_transfers == 0
+
+
+async def test_agents_listener_removed(hass: HomeAssistant) -> None:
+    def listener() -> None:
+        pass
+
+    remove = async_register_backup_agents_listener(hass, listener=listener)
+    assert hass.data[DATA_BACKUP_AGENT_LISTENERS] == [listener]
+
+    remove()
+    assert DATA_BACKUP_AGENT_LISTENERS not in hass.data
+
+
+def rclone_fails(command: str, message: str):
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise RcloneError(command, 1, message)
+
+    return fail
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_upload_error_when_listing_fails(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The folder can't be listed, so a copy may be there: nothing is deleted.
+    agent = await get_agent(hass)
+    rclone = agent._rclone
+    deleted: list[str] = []
+
+    async def delete_file(name: str) -> None:
+        deleted.append(name)
+
+    monkeypatch.setattr(rclone, "list_files", rclone_fails("lsjson", "list failed"))
+    monkeypatch.setattr(rclone, "upload", rclone_fails("rcat", "upload failed"))
+    monkeypatch.setattr(rclone, "delete_file", delete_file)
+
+    with pytest.raises(
+        BackupAgentError, match="Failed to upload backups: upload failed"
+    ):
+        await agent.async_upload_backup(
+            open_stream=stream_of(b"abc"),
+            backup=make_backup(3),
+            on_progress=lambda **_: None,
+        )
+    assert deleted == []
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_failed_upload_cleanup_fails(
+    hass: HomeAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    agent = await get_agent(hass)
+    monkeypatch.setattr(
+        agent._rclone, "delete_file", rclone_fails("deletefile", "permission denied")
+    )
+
+    with pytest.raises(RuntimeError):
+        await agent.async_upload_backup(
+            open_stream=stream_of(b"x" * 50_000, fail_after=20_000),
+            backup=make_backup(50_000),
+            on_progress=lambda **_: None,
+        )
+    assert "permission denied" in caplog.text
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_download_error(hass: HomeAssistant, remote_dir: Path) -> None:
+    agent = await get_agent(hass)
+    data = b"payload"
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    await agent.async_list_backups()
+    archive, _ = backup_filenames(backup)
+    (remote_dir / archive).unlink()
+
+    stream = await agent.async_download_backup(backup.backup_id)
+    with pytest.raises(BackupAgentError, match="Failed to download backups"):
+        async for _ in stream:
+            pass
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_delete_error(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    data = b"payload"
+    backup = make_backup(len(data))
+    await agent.async_upload_backup(
+        open_stream=stream_of(data), backup=backup, on_progress=lambda **_: None
+    )
+    monkeypatch.setattr(
+        agent._rclone, "delete_file", rclone_fails("deletefile", "permission denied")
+    )
+
+    with pytest.raises(BackupAgentError, match="Failed to delete backups"):
+        await agent.async_delete_backup(backup.backup_id)

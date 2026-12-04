@@ -28,6 +28,9 @@
           "path": "Folder"
         },
         "data_description": {
+          "api_key": "What `export-api-key` prints in the Filen CLI.",
+          "email": "The email address you sign in to Filen with.",
+          "password": "Your Filen password.",
           "path": "Folder on the remote for backups. It's created if it doesn't exist."
         },
         "description": "rclone {version} needs your account's API key as well as the password. Get it by running `export-api-key` in the Filen CLI.\n\nKnown problem: in rclone {version}, if a Filen upload has to retry part of a file, it can store a corrupt copy and still report success. Don't rely on Filen as your only offsite copy until the integration moves to a fixed rclone.",
@@ -114,10 +117,12 @@
           "secret_access_key": "Secret access key"
         },
         "data_description": {
+          "access_key_id": "From the provider's API key or access key page.",
           "endpoint": "The service's S3 endpoint URL. Leave empty for AWS.",
           "path": "The bucket, then the folder inside it, such as my-bucket/HomeAssistant/Backups. The bucket is created if the key is allowed to.",
           "provider": "Pick Other for a service that isn't listed, or type the name rclone uses for it.",
-          "region": "For AWS, the region the bucket is in, such as eu-west-2. Empty means us-east-1. Other providers usually need none."
+          "region": "For AWS, the region the bucket is in, such as eu-west-2. Empty means us-east-1. Other providers usually need none.",
+          "secret_access_key": "The secret that goes with the access key ID."
         },
         "sections": {
           "advanced": {
@@ -143,9 +148,13 @@
           "username": "Username"
         },
         "data_description": {
+          "host": "Name or IP address of the server.",
           "key_passphrase": "Only if the key is encrypted.",
+          "password": "Can be left empty when logging in with a private key.",
           "path": "Relative to the user's home folder unless it starts with /. It's created if it doesn't exist.",
-          "private_key": "The whole key in PEM format, from -----BEGIN to -----END."
+          "port": "Usually 22.",
+          "private_key": "The whole key in PEM format, from -----BEGIN to -----END.",
+          "username": "The account to log in as."
         },
         "description": "Give a password, a private key, or both.",
         "sections": {
@@ -169,7 +178,8 @@
         },
         "data_description": {
           "path": "Folder on the remote for backups. It's created if it doesn't exist.",
-          "provider": "For pCloud, pick the region your account was created in."
+          "provider": "For pCloud, pick the region your account was created in.",
+          "token": "What rclone authorize printed. The JSON between the arrows is enough."
         },
         "description": "On any computer with rclone and a web browser, run `rclone authorize dropbox` (or `box`, or `pcloud`), sign in, and paste what it prints below. The part between the arrows is enough.\n\nFor OneDrive and Google Drive, use Paste config instead: they need choices that `rclone config` makes.",
         "sections": {
@@ -208,7 +218,9 @@
         "data_description": {
           "password": "Use an app password where the server offers them.",
           "path": "Folder on the remote for backups. It's created if it doesn't exist.",
-          "url": "For Nextcloud, something like {nextcloud_url}."
+          "url": "For Nextcloud, something like {nextcloud_url}.",
+          "username": "Can be left empty if the server doesn't ask for one.",
+          "vendor": "Lets rclone use the server's own features, such as chunked uploads on Nextcloud. Pick Other if yours isn't listed."
         },
         "sections": {
           "advanced": {
@@ -223,6 +235,26 @@
         },
         "title": "WebDAV server"
       }
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "The remote turned down the credentials: {error}"
+    },
+    "cannot_connect": {
+      "message": "rclone couldn't use the remote: {error}"
+    },
+    "invalid_config": {
+      "message": "rclone can't use this location's config or extra flags: {error}. Change them under Reconfigure or Configure."
+    },
+    "rclone_unavailable": {
+      "message": "rclone isn't available: {error}"
+    }
+  },
+  "issues": {
+    "setup_failed": {
+      "title": "rclone Backup location {title} can't start",
+      "description": "{error}\n\nThis won't fix itself. Open the location under Settings → Devices & services → rclone Backup and use Reconfigure to change its config, folder or rclone binary, or Configure to change its extra flags."
     }
   },
   "options": {

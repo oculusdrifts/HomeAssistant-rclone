@@ -1,13 +1,22 @@
 """Store Home Assistant backups on any remote rclone supports."""
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 import functools
 import logging
+from pathlib import Path
+import shutil
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+)
+from homeassistant.helpers import issue_registry as ir
 
 from .binary import RcloneBinaryError, async_get_rclone_binary
 from .const import (
@@ -19,12 +28,17 @@ from .const import (
     CONF_STALL_TIMEOUT,
     DATA_BACKUP_AGENT_LISTENERS,
     DEFAULT_STALL_MINUTES,
+    DOMAIN,
     working_dir,
 )
 from .flags import FlagError, parse_flags
 from .rclone import Rclone, RcloneError
 
 _LOGGER = logging.getLogger(__name__)
+
+# A config written for a check in a config flow is removed when the check
+# ends. One older than this was left by a crash, and holds credentials.
+STALE_FLOW_CONFIG_AGE = 3600
 
 type RcloneConfigEntry = ConfigEntry[Rclone]
 
@@ -66,10 +80,21 @@ def entry_flags(options: Mapping[str, Any]) -> list[str]:
 
 async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bool:
     """Set up an rclone remote as a backup location."""
+    await hass.async_add_executor_job(
+        remove_stale_flow_configs, working_dir(hass) / "config"
+    )
     try:
         binary = await async_get_rclone_binary(hass, entry.data.get(CONF_RCLONE_PATH))
     except RcloneBinaryError as err:
-        raise ConfigEntryNotReady(str(err)) from err
+        # A failed download is retried. No download for this machine, or
+        # a configured binary that isn't there, needs the user.
+        if err.permanent:
+            raise setup_failed(hass, entry, "rclone_unavailable", str(err)) from err
+        raise ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="rclone_unavailable",
+            translation_placeholders={"error": str(err)},
+        ) from err
 
     @callback
     def store_config(text: str) -> None:
@@ -95,10 +120,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
     try:
         await rclone.mkdir()
     except RcloneError as err:
+        placeholders = {"error": err.reason}
         if err.auth_failed:
-            raise ConfigEntryAuthFailed(err.reason) from err
-        raise ConfigEntryNotReady(str(err)) from err
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN,
+                translation_key="auth_failed",
+                translation_placeholders=placeholders,
+            ) from err
+        if err.config_invalid:
+            raise setup_failed(hass, entry, "invalid_config", err.reason) from err
+        raise ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="cannot_connect",
+            translation_placeholders=placeholders,
+        ) from err
 
+    ir.async_delete_issue(hass, DOMAIN, setup_issue_id(entry))
     entry.runtime_data = rclone
 
     def notify_backup_listeners() -> None:
@@ -116,5 +153,52 @@ async def async_unload_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> b
 
 async def async_remove_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> None:
     """Delete the config file copy, which holds the remote's credentials."""
+    ir.async_delete_issue(hass, DOMAIN, setup_issue_id(entry))
     path = working_dir(hass) / "config" / f"{entry.entry_id}.conf"
     await hass.async_add_executor_job(functools.partial(path.unlink, missing_ok=True))
+    others = [
+        other
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ]
+    if not others and not hass.config_entries.flow.async_progress_by_handler(DOMAIN):
+        # The last location is gone, so the downloaded rclone and its cache
+        # are no longer needed.
+        await hass.async_add_executor_job(
+            functools.partial(shutil.rmtree, working_dir(hass), ignore_errors=True)
+        )
+
+
+def setup_issue_id(entry: RcloneConfigEntry) -> str:
+    """Return the ID of the repair issue for a location that can't start."""
+    return f"setup_failed_{entry.entry_id}"
+
+
+def setup_failed(
+    hass: HomeAssistant, entry: RcloneConfigEntry, key: str, error: str
+) -> ConfigEntryError:
+    """Open a repair issue for a failure only the user can fix, and return the error."""
+    # Not retried, so without the issue nothing would point the user at it.
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        setup_issue_id(entry),
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key="setup_failed",
+        translation_placeholders={"title": entry.title, "error": error},
+    )
+    return ConfigEntryError(
+        translation_domain=DOMAIN,
+        translation_key=key,
+        translation_placeholders={"error": error},
+    )
+
+
+def remove_stale_flow_configs(directory: Path) -> None:
+    """Delete config files left behind by config flow checks."""
+    cutoff = time.time() - STALE_FLOW_CONFIG_AGE
+    for path in directory.glob("flow-*.conf"):
+        with contextlib.suppress(OSError):
+            if path.stat().st_mtime < cutoff:
+                path.unlink()

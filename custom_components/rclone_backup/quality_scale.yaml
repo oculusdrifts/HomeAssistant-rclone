@@ -1,0 +1,135 @@
+rules:
+  # Bronze
+  action-setup:
+    status: exempt
+    comment: The integration registers no actions.
+  appropriate-polling:
+    status: exempt
+    comment: Nothing is polled. Backups are listed when the backup manager asks.
+  brands: done
+  common-modules:
+    status: done
+    comment: There is no coordinator or base entity to move.
+  config-flow: done
+  config-flow-test-coverage: done
+  dependency-transparency:
+    status: done
+    comment: |
+      No Python requirements. The rclone binary is MIT licensed, built by
+      rclone's public CI, pinned to one release and checked against SHA-256
+      sums whose signature is verified before each bump.
+  docs-actions:
+    status: exempt
+    comment: The integration registers no actions.
+  docs-high-level-description: done
+  docs-installation-instructions: done
+  docs-removal-instructions: done
+  entity-event-setup:
+    status: exempt
+    comment: The integration has no entities.
+  entity-unique-id:
+    status: exempt
+    comment: The integration has no entities.
+  has-entity-name:
+    status: exempt
+    comment: The integration has no entities.
+  runtime-data: done
+  test-before-configure: done
+  test-before-setup: done
+  unique-config-entry:
+    status: done
+    comment: |
+      Entries are matched on remote name and folder. Storage backends have no
+      common account identifier to use as a unique ID.
+  docs-conditions:
+    status: exempt
+    comment: The integration provides no conditions.
+  docs-triggers:
+    status: exempt
+    comment: The integration provides no triggers.
+
+  # Silver
+  action-exceptions:
+    status: exempt
+    comment: The integration registers no actions.
+  config-entry-unloading: done
+  docs-configuration-parameters: done
+  docs-installation-parameters: done
+  entity-unavailable:
+    status: exempt
+    comment: The integration has no entities.
+  integration-owner: done
+  log-when-unavailable:
+    status: exempt
+    comment: |
+      The integration has no entities. Failures reach the backup manager as
+      BackupAgentError.
+  parallel-updates:
+    status: exempt
+    comment: The integration has no entity platforms.
+  reauthentication-flow: done
+  test-coverage: done
+
+  # Gold
+  devices:
+    status: exempt
+    comment: Each entry is a storage location, not a device.
+  diagnostics: done
+  discovery:
+    status: exempt
+    comment: Remote storage can't be discovered on the network.
+  discovery-update-info:
+    status: exempt
+    comment: Remote storage can't be discovered on the network.
+  docs-data-update:
+    status: exempt
+    comment: The integration neither polls nor receives pushed data.
+  docs-examples:
+    status: exempt
+    comment: The integration only provides a backup location, with nothing to automate.
+  docs-known-limitations: done
+  docs-supported-devices:
+    status: exempt
+    comment: The integration supports storage services, not devices.
+  docs-supported-functions: done
+  docs-troubleshooting: done
+  docs-use-cases: done
+  dynamic-devices:
+    status: exempt
+    comment: The integration has no devices.
+  entity-category:
+    status: exempt
+    comment: The integration has no entities.
+  entity-device-class:
+    status: exempt
+    comment: The integration has no entities.
+  entity-disabled-by-default:
+    status: exempt
+    comment: The integration has no entities.
+  entity-translations:
+    status: exempt
+    comment: The integration has no entities.
+  exception-translations:
+    status: done
+    comment: |
+      Setup errors are translated. BackupAgentError messages are not, as in
+      the core backup agents.
+  icon-translations:
+    status: exempt
+    comment: The integration has no entities.
+  reconfiguration-flow: done
+  repair-issues: done
+  stale-devices:
+    status: exempt
+    comment: The integration has no devices.
+
+  # Platinum
+  async-dependency:
+    status: done
+    comment: rclone runs as an asyncio subprocess. There is no Python library.
+  inject-websession:
+    status: done
+    comment: The rclone download uses Home Assistant's aiohttp session.
+  strict-typing:
+    status: todo
+    comment: mypy isn't run yet.

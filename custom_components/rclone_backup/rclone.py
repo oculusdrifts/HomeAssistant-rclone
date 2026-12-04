@@ -51,6 +51,12 @@ _SEPARATOR = "\x1e"
 # Strips "2026/12/04 10:00:00 ERROR : " style prefixes from rclone's log lines.
 _LOG_PREFIX = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (?:[A-Z]+ ?: )?")
 
+# rclone can't start with this config or these flags. Running it again
+# won't change that.
+_CONFIG_INVALID = re.compile(
+    r"didn't find backend called|unknown (?:shorthand )?flag", re.IGNORECASE
+)
+
 # Messages that mean the remote turned the credentials down, as opposed to
 # being unreachable. Each backend words it differently, so this is a list of
 # the ones seen in practice. "couldn't fetch token" isn't here: rclone says
@@ -93,6 +99,11 @@ class RcloneError(Exception):
     def not_found(self) -> bool:
         """Return True if rclone reported a missing file or directory."""
         return self.returncode in (EXIT_DIRECTORY_NOT_FOUND, EXIT_FILE_NOT_FOUND)
+
+    @property
+    def config_invalid(self) -> bool:
+        """Return True if rclone refused the config or flags it was given."""
+        return _CONFIG_INVALID.search(self._stderr) is not None
 
     @property
     def credentials_rejected(self) -> bool:

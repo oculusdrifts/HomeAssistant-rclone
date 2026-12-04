@@ -88,6 +88,18 @@ async def test_config_errors(
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {field: error}
+    await finish(hass, result, rclone_binary, remote_dir)
+
+
+async def finish(
+    hass: HomeAssistant, result: dict[str, Any], rclone_binary: str, remote_dir: Path
+) -> None:
+    """Correct the form and check the flow then adds the location."""
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], form(LOCAL_CONFIG, "", str(remote_dir), rclone_binary)
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 async def test_pick_one_of_several_remotes(
@@ -100,21 +112,48 @@ async def test_pick_one_of_several_remotes(
     assert result["data"][CONF_REMOTE] == "local"
 
 
-async def test_cannot_connect(hass: HomeAssistant, rclone_binary: str) -> None:
+async def test_cannot_connect(
+    hass: HomeAssistant, rclone_binary: str, remote_dir: Path
+) -> None:
     config = "[bad]\ntype = no-such-backend\n"
     result = await submit(hass, form(config, "", "Backups", rclone_binary))
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "cannot_connect"}
     assert "no-such-backend" in result["description_placeholders"]["error"]
+    await finish(hass, result, rclone_binary, remote_dir)
 
 
-async def test_rclone_unavailable(hass: HomeAssistant, tmp_path: Path) -> None:
+async def test_rclone_unavailable(
+    hass: HomeAssistant, tmp_path: Path, rclone_binary: str, remote_dir: Path
+) -> None:
     missing = str(tmp_path / "missing-rclone")
     result = await submit(hass, form(LOCAL_CONFIG, "", "Backups", missing))
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "rclone_unavailable"}
+    await finish(hass, result, rclone_binary, remote_dir)
+
+
+async def test_rclone_path_left_empty(
+    hass: HomeAssistant, rclone_binary: str, remote_dir: Path
+) -> None:
+    # The downloaded rclone is used, and no path is stored with the entry.
+    with (
+        patch(
+            "custom_components.rclone_backup.config_flow.async_get_rclone_binary",
+            return_value=rclone_binary,
+        ),
+        patch(
+            "custom_components.rclone_backup.async_get_rclone_binary",
+            return_value=rclone_binary,
+        ),
+    ):
+        result = await submit(hass, form(LOCAL_CONFIG, "", str(remote_dir)))
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert CONF_RCLONE_PATH not in result["data"]
 
 
 async def test_already_configured(
@@ -183,6 +222,31 @@ async def test_options_refused(
     placeholders = result["description_placeholders"]
     assert detail in placeholders["flag"] + placeholders["error"]
     assert setup_entry.options == {}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 10}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert setup_entry.options[CONF_EXTRA_FLAGS] == "--bwlimit 1M"
+
+
+async def test_options_for_entry_not_loaded(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    # Checked with a config written just for the check.
+    config_entry.add_to_hass(hass)
+
+    result = await configure_options(
+        hass, config_entry, {CONF_EXTRA_FLAGS: "--bwlimit fast", CONF_STALL_TIMEOUT: 5}
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_EXTRA_FLAGS: "--bwlimit 1M", CONF_STALL_TIMEOUT: 5}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
 def dav_entry(webdav: WebDav, rclone_binary: str, password: str) -> MockConfigEntry:
@@ -307,6 +371,20 @@ async def test_reconfigure_errors(
     )
     assert result["errors"] == {CONF_REMOTE: "remote_not_found"}
 
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        form("[bad]\ntype = no-such-backend\n", "", str(tmp_path / "x"), binary),
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "no-such-backend" in result["description_placeholders"]["error"]
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], form("", "", str(tmp_path / "x"), binary)
+    )
+    await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
+    assert setup_entry.data[CONF_RCLONE_CONFIG] == LOCAL_CONFIG
+
 
 async def test_options_checked_through_the_loaded_entry(
     hass: HomeAssistant, setup_entry: MockConfigEntry
@@ -337,7 +415,14 @@ async def test_reconfigure_refused_during_transfer(
     )
 
     assert result["errors"] == {"base": "transfer_in_progress"}
+
     setup_entry.runtime_data.active_transfers = 0
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        form("", "", str(tmp_path / "x"), setup_entry.data[CONF_RCLONE_PATH]),
+    )
+    await hass.async_block_till_done()
+    assert result["reason"] == "reconfigure_successful"
 
 
 async def test_reauth_refused_during_transfer(
@@ -351,8 +436,13 @@ async def test_reauth_refused_during_transfer(
     )
 
     assert result["errors"] == {"base": "transfer_in_progress"}
-    assert setup_entry.data[CONF_RCLONE_CONFIG] == LOCAL_CONFIG
+
     setup_entry.runtime_data.active_transfers = 0
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_RCLONE_CONFIG: LOCAL_CONFIG}
+    )
+    await hass.async_block_till_done()
+    assert result["reason"] == "reauth_successful"
 
 
 @pytest.mark.parametrize(

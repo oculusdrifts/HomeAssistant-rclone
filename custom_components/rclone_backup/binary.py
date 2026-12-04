@@ -49,6 +49,11 @@ _DOWNLOAD_LOCK: HassKey[asyncio.Lock] = HassKey(f"{DOMAIN}.download_lock")
 class RcloneBinaryError(Exception):
     """No usable rclone binary."""
 
+    def __init__(self, message: str, *, permanent: bool = True) -> None:
+        """Store whether trying again later could help."""
+        super().__init__(message)
+        self.permanent = permanent
+
 
 def rclone_arch() -> str:
     """Return rclone's name for this machine's architecture."""
@@ -95,7 +100,9 @@ async def async_get_rclone_binary(
                 response.raise_for_status()
                 data = await response.read()
         except (aiohttp.ClientError, TimeoutError) as err:
-            raise RcloneBinaryError(f"Could not download rclone: {err}") from err
+            raise RcloneBinaryError(
+                f"Could not download rclone: {err}", permanent=False
+            ) from err
 
         await hass.async_add_executor_job(_install, data, arch, target)
     return str(target)
