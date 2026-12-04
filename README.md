@@ -81,6 +81,9 @@ config you paste.
   your quota. pCloud keeps them for 15 days on Free and 30 days on Premium and
   Lifetime plans. Don't use `rclone cleanup` to empty it: on pCloud it clears the
   whole trash, not just backups.
+- **Drime:** deleted backups go to the Drime trash and still count against your
+  storage, and rclone can't empty it. To delete backups for good instead, add
+  `hard_delete = true` to the remote's section in the config you paste.
 
 ## Encryption
 
