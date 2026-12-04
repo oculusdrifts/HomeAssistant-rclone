@@ -22,6 +22,8 @@ import tempfile
 import time
 from typing import Any
 
+from .hostkeys import digest, host_key_algorithms, known_hosts
+
 _LOGGER = logging.getLogger(__name__)
 
 READ_CHUNK_SIZE = 64 * 1024
@@ -83,6 +85,10 @@ _AUTH_FAILED = re.compile(
 )
 
 
+# The SFTP server answered with a host key the location doesn't trust.
+_HOST_KEY_REJECTED = re.compile(r"knownhosts: key (?:mismatch|is unknown)")
+
+
 class RcloneError(Exception):
     """An rclone command failed."""
 
@@ -113,6 +119,11 @@ class RcloneError(Exception):
     def credentials_rejected(self) -> bool:
         """Return True if rclone says the remote turned the credentials down."""
         return _AUTH_FAILED.search(self._stderr) is not None
+
+    @property
+    def host_key_rejected(self) -> bool:
+        """Return True if the SFTP server's host key isn't the one pinned."""
+        return _HOST_KEY_REJECTED.search(self._stderr) is not None
 
     @property
     def auth_failed(self) -> bool:
@@ -208,6 +219,7 @@ class Rclone:
         on_config_change: Callable[[str], None] | None = None,
         stall_timeout: float = DEFAULT_STALL_TIMEOUT,
         extra_args: Sequence[str] = (),
+        host_keys: Sequence[str] = (),
     ) -> None:
         """Set up the wrapper. Call write_config before running anything."""
         self._binary = binary
@@ -219,6 +231,9 @@ class Rclone:
         self._on_config_change = on_config_change
         self._stall_timeout = stall_timeout
         self._extra_args = list(extra_args)
+        # SFTP host keys to accept. None pinned leaves it to the config.
+        self._host_keys = list(host_keys)
+        self._known_hosts_file: Path | None = None
         self._config_text: str | None = None
         self._shared = _Shared()
         # Uploads and downloads running now.
@@ -230,8 +245,10 @@ class Rclone:
         # aren't counted; callers expect those.
         self.last_error: tuple[float, RcloneError] | None = None
 
-    def with_extra_args(self, extra_args: Sequence[str]) -> Rclone:
-        """Return a wrapper for the same config file with other extra flags.
+    def with_options(
+        self, extra_args: Sequence[str], host_keys: Sequence[str]
+    ) -> Rclone:
+        """Return a wrapper for the same config file with other options.
 
         It shares this one's lock and config file, so a token it refreshes
         is the one later runs use.
@@ -245,6 +262,7 @@ class Rclone:
             on_config_change=self._on_config_change,
             stall_timeout=self._stall_timeout,
             extra_args=extra_args,
+            host_keys=host_keys,
         )
         other._shared = self._shared
         other._config_text = self._config_text
@@ -304,6 +322,10 @@ class Rclone:
     def remove_config(self) -> None:
         """Delete the config file, which holds the remote's credentials. This blocks."""
         self._config_file.unlink(missing_ok=True)
+        for path in self._config_file.parent.glob(
+            f"{self._config_file.stem}.*.known_hosts"
+        ):
+            path.unlink(missing_ok=True)
 
     async def version(self) -> str:
         """Return the first line of `rclone version`."""
@@ -426,7 +448,7 @@ class Rclone:
     ) -> None:
         before = self._config_text
         proc = await asyncio.create_subprocess_exec(
-            *self._command("rcat", "--size", str(size), self.remote_path(name)),
+            *await self._command("rcat", "--size", str(size), self.remote_path(name)),
             stdin=PIPE,
             stdout=DEVNULL,
             stderr=PIPE,
@@ -521,7 +543,7 @@ class Rclone:
     async def _download(self, name: str) -> AsyncIterator[bytes]:
         before = self._config_text
         proc = await asyncio.create_subprocess_exec(
-            *self._command("cat", self.remote_path(name)),
+            *await self._command("cat", self.remote_path(name)),
             stdin=DEVNULL,
             stdout=PIPE,
             stderr=PIPE,
@@ -551,7 +573,7 @@ class Rclone:
         if returncode:
             raise self._failed(RcloneError("cat", returncode, message), before)
 
-    def _command(self, *args: str, fail_fast: bool = False) -> list[str]:
+    async def _command(self, *args: str, fail_fast: bool = False) -> list[str]:
         command = [
             self._binary,
             "--config",
@@ -562,11 +584,31 @@ class Rclone:
         ]
         if self._cache_dir is not None:
             command += ["--cache-dir", str(self._cache_dir)]
+        if self._host_keys:
+            command += [
+                "--sftp-known-hosts-file",
+                str(await self._write_known_hosts()),
+                "--sftp-host-key-algorithms",
+                host_key_algorithms(self._host_keys),
+            ]
         if fail_fast:
             command += FAIL_FAST_ARGS
         # Extra flags go after the subcommand, so a flag that wrongly expects
         # a value can't swallow the subcommand.
         return [*command, args[0], *self._extra_args, *args[1:]]
+
+    async def _write_known_hosts(self) -> Path:
+        # Named after what's in it, so a wrapper checking other keys never
+        # changes the file a running transfer reads.
+        text = known_hosts(self._config_text or "", self._host_keys)
+        path = self._config_file.with_name(
+            f"{self._config_file.stem}.{digest(text)}.known_hosts"
+        )
+        if path != self._known_hosts_file:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, _write_file, path, text)
+            self._known_hosts_file = path
+        return path
 
     @contextlib.asynccontextmanager
     async def _progress_within(
@@ -612,7 +654,7 @@ class Rclone:
         self, args: Sequence[str], stdin: bytes | None, before: str | None
     ) -> bytes:
         proc = await asyncio.create_subprocess_exec(
-            *self._command(*args, fail_fast=True),
+            *await self._command(*args, fail_fast=True),
             stdin=DEVNULL if stdin is None else PIPE,
             stdout=PIPE,
             stderr=PIPE,
@@ -663,6 +705,13 @@ class _Shared:
         # in the wrong order and leave the older token stored.
         self.readback_lock = asyncio.Lock()
         self.retired = False
+
+
+def _write_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(text, encoding="utf-8")
+    os.replace(partial, path)
 
 
 def _read_folder(folder: Path, pattern: str) -> dict[str, bytes] | None:

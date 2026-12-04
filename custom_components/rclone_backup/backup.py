@@ -22,7 +22,7 @@ from homeassistant.components.backup import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
-from . import RcloneConfigEntry
+from . import RcloneConfigEntry, create_setup_issue
 from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN
 from .rclone import Rclone, RcloneError
 
@@ -381,6 +381,8 @@ class RcloneBackupAgent(BackupAgent):
         if err.auth_failed:
             # Ask for fresh credentials. Does nothing if already asking.
             self._entry.async_start_reauth(self._hass)
+        elif err.host_key_rejected:
+            create_setup_issue(self._hass, self._entry, "host_key_rejected", err.reason)
         return BackupAgentError(f"Failed to {action} backups: {err.reason}")
 
     async def _delete_if_present(self, name: str) -> None:

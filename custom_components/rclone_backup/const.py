@@ -17,6 +17,7 @@ CONF_RCLONE_PATH: Final = "rclone_path"
 # Options
 CONF_EXTRA_FLAGS: Final = "extra_flags"
 CONF_STALL_TIMEOUT: Final = "stall_timeout"
+CONF_HOST_KEY: Final = "host_key"
 
 SECTION_ADVANCED: Final = "advanced"
 

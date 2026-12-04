@@ -30,10 +30,11 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from . import create_rclone, entry_flags
+from . import create_rclone, entry_flags, entry_host_keys
 from .binary import RCLONE_VERSION, RcloneBinaryError, async_get_rclone_binary
 from .const import (
     CONF_EXTRA_FLAGS,
+    CONF_HOST_KEY,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
@@ -57,6 +58,7 @@ from .guided import (
     WEBDAV_VENDORS,
     GuidedError,
 )
+from .hostkeys import HostKeyError, has_sftp, parse_host_keys
 from .rclone import Rclone, RcloneError
 
 
@@ -76,6 +78,7 @@ async def async_check_remote(
     path: str,
     rclone_path: str | None,
     extra_args: Sequence[str] = (),
+    host_keys: Sequence[str] = (),
 ) -> str | tuple[str, str]:
     """Create the folder on the remote and list it.
 
@@ -88,17 +91,30 @@ async def async_check_remote(
         return "rclone_unavailable", str(err)
 
     rclone = create_rclone(
-        hass, binary, f"flow-{uuid4().hex}", remote, path, extra_args=extra_args
+        hass,
+        binary,
+        f"flow-{uuid4().hex}",
+        remote,
+        path,
+        extra_args=extra_args,
+        host_keys=host_keys,
     )
     try:
         await hass.async_add_executor_job(rclone.write_config, text)
         await rclone.mkdir()
         await rclone.list_files()
     except RcloneError as err:
-        return "cannot_connect", err.reason
+        return connect_error(err)
     finally:
         await hass.async_add_executor_job(rclone.remove_config)
     return rclone.config_text or text
+
+
+def connect_error(err: RcloneError) -> tuple[str, str]:
+    """Return the form error for a remote that failed its check."""
+    if err.host_key_rejected:
+        return "host_key_rejected", err.reason
+    return "cannot_connect", err.reason
 
 
 def choose_remote(text: str, remote: str) -> tuple[str, dict[str, str]]:
@@ -166,6 +182,7 @@ GUIDED_SCHEMAS = {
             vol.Optional("password"): PASSWORD,
             vol.Optional("private_key"): MULTILINE,
             vol.Optional("key_passphrase"): PASSWORD,
+            vol.Optional(CONF_HOST_KEY): MULTILINE,
             **FOLDER_AND_ADVANCED,
         }
     ),
@@ -330,8 +347,11 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             _, _, path, rclone_path = read_location(user_input)
             try:
+                host_keys = parse_host_keys(user_input.get(CONF_HOST_KEY, ""))
                 binary = await async_get_rclone_binary(self.hass, rclone_path or None)
                 remote, text = await BUILDERS[kind](binary, user_input)
+            except HostKeyError:
+                errors[CONF_HOST_KEY] = "invalid_host_key"
             except RcloneBinaryError as err:
                 errors["base"], placeholders["error"] = "rclone_unavailable", str(err)
             except RcloneError as err:
@@ -339,7 +359,9 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
             except GuidedError as err:
                 errors[err.field] = err.key
             else:
-                result = await self._async_add_location(text, remote, path, rclone_path)
+                result = await self._async_add_location(
+                    text, remote, path, rclone_path, host_keys
+                )
                 if not isinstance(result, tuple):
                     return result
                 errors["base"], placeholders["error"] = result
@@ -360,16 +382,24 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def _async_add_location(
-        self, text: str, remote: str, path: str, rclone_path: str
+        self,
+        text: str,
+        remote: str,
+        path: str,
+        rclone_path: str,
+        host_keys: Sequence[str] = (),
     ) -> ConfigFlowResult | tuple[str, str]:
         """Check the remote and create the entry, or return an error."""
         self._async_abort_entries_match({CONF_REMOTE: remote, CONF_PATH: path})
-        result = await async_check_remote(self.hass, text, remote, path, rclone_path)
+        result = await async_check_remote(
+            self.hass, text, remote, path, rclone_path, host_keys=host_keys
+        )
         if isinstance(result, tuple):
             return result
         return self.async_create_entry(
             title=f"{remote}:{path}",
             data=location_data(result, remote, path, rclone_path),
+            options={CONF_HOST_KEY: "\n".join(host_keys)} if host_keys else {},
         )
 
     @override
@@ -401,6 +431,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                     entry.data[CONF_PATH],
                     entry.data.get(CONF_RCLONE_PATH),
                     entry_flags(entry.options),
+                    entry_host_keys(entry.options),
                 )
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
@@ -447,6 +478,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                     path,
                     rclone_path,
                     entry_flags(entry.options),
+                    entry_host_keys(entry.options),
                 )
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
@@ -485,8 +517,9 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         return RcloneOptionsFlow()
 
 
-OPTIONS_SCHEMA = vol.Schema(
-    {
+def options_schema(sftp: bool) -> vol.Schema:
+    """Return the options form, with the host key only for SFTP locations."""
+    fields: dict[Any, Any] = {
         vol.Optional(CONF_EXTRA_FLAGS, default=""): str,
         vol.Required(CONF_STALL_TIMEOUT, default=DEFAULT_STALL_MINUTES): NumberSelector(
             NumberSelectorConfig(
@@ -498,7 +531,9 @@ OPTIONS_SCHEMA = vol.Schema(
             )
         ),
     }
-)
+    if sftp:
+        fields[vol.Optional(CONF_HOST_KEY)] = MULTILINE
+    return vol.Schema(fields)
 
 
 class RcloneOptionsFlow(OptionsFlowWithReload):
@@ -511,42 +546,52 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
         errors: dict[str, str] = {}
         placeholders = {"flag": "", "error": ""}
 
+        sftp = has_sftp(self.config_entry.data[CONF_RCLONE_CONFIG])
         if user_input is not None:
             text = user_input.get(CONF_EXTRA_FLAGS, "").strip()
             flags: list[str] | None = None
+            host_keys: list[str] = []
             try:
                 flags = parse_flags(text)
             except FlagError as err:
                 errors[CONF_EXTRA_FLAGS] = err.key
                 placeholders["flag"] = err.flag
+            try:
+                host_keys = parse_host_keys(user_input.get(CONF_HOST_KEY, ""))
+            except HostKeyError:
+                errors[CONF_HOST_KEY] = "invalid_host_key"
             # Saving reloads the location.
             if flags is not None and location_busy(self.config_entry):
                 errors["base"] = "transfer_in_progress"
             if flags is not None and not errors:
-                # rclone checks the values, such as a --bwlimit it can't parse.
-                result = await self._async_check_flags(flags)
+                # rclone checks the values, such as a --bwlimit it can't parse,
+                # and that the server has one of the host keys.
+                result = await self._async_check_options(flags, host_keys)
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
                 elif location_busy(self.config_entry):
                     errors["base"] = "transfer_in_progress"
                 else:
-                    return self.async_create_entry(
-                        data={
-                            CONF_EXTRA_FLAGS: text,
-                            CONF_STALL_TIMEOUT: int(user_input[CONF_STALL_TIMEOUT]),
-                        }
-                    )
+                    options: dict[str, Any] = {
+                        CONF_EXTRA_FLAGS: text,
+                        CONF_STALL_TIMEOUT: int(user_input[CONF_STALL_TIMEOUT]),
+                    }
+                    if host_keys:
+                        options[CONF_HOST_KEY] = "\n".join(host_keys)
+                    return self.async_create_entry(data=options)
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                OPTIONS_SCHEMA, user_input or self.config_entry.options
+                options_schema(sftp), user_input or self.config_entry.options
             ),
             errors=errors,
             description_placeholders=placeholders,
         )
 
-    async def _async_check_flags(self, flags: list[str]) -> str | tuple[str, str]:
+    async def _async_check_options(
+        self, flags: list[str], host_keys: list[str]
+    ) -> str | tuple[str, str]:
         entry = self.config_entry
         rclone: Rclone | None = getattr(entry, "runtime_data", None)
         if rclone is None:
@@ -558,15 +603,16 @@ class RcloneOptionsFlow(OptionsFlowWithReload):
                 data[CONF_PATH],
                 data.get(CONF_RCLONE_PATH),
                 flags,
+                host_keys,
             )
         # Through the location's own config file, so a token refreshed now
         # is stored with the entry, as any other run's would be.
-        check = rclone.with_extra_args(flags)
+        check = rclone.with_options(flags, host_keys)
         try:
             await check.mkdir()
             await check.list_files()
         except RcloneError as err:
-            return "cannot_connect", err.reason
+            return connect_error(err)
         return ""
 
 

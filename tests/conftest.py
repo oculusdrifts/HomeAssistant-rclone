@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import shutil
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from homeassistant.core import HomeAssistant
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -24,6 +26,18 @@ from custom_components.rclone_backup.const import (
 )
 
 LOCAL_CONFIG = "[local]\ntype = local\n"
+
+
+def server_host_key(sftp_root: Path) -> str:
+    """Return the ed25519 host key of the sftp_server fixture's server."""
+    pub = sftp_root.parent / "sftp-cache" / "serve-sftp" / "id_ed25519.pub"
+    return " ".join(pub.read_text().split()[:2])
+
+
+def other_host_key() -> str:
+    """Return an ed25519 host key that no test server has."""
+    key = Ed25519PrivateKey.generate().public_key()
+    return key.public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
 
 
 @pytest.fixture(autouse=True)

@@ -21,6 +21,7 @@ from homeassistant.helpers import issue_registry as ir
 from .binary import RcloneBinaryError, async_get_rclone_binary
 from .const import (
     CONF_EXTRA_FLAGS,
+    CONF_HOST_KEY,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
@@ -32,6 +33,7 @@ from .const import (
     working_dir,
 )
 from .flags import FlagError, parse_flags
+from .hostkeys import HostKeyError, parse_host_keys
 from .rclone import Rclone, RcloneError
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,6 +55,7 @@ def create_rclone(
     *,
     stall_minutes: float = DEFAULT_STALL_MINUTES,
     extra_args: Sequence[str] = (),
+    host_keys: Sequence[str] = (),
 ) -> Rclone:
     """Return an Rclone wrapper using a config file named after `name`."""
     base = working_dir(hass)
@@ -65,7 +68,18 @@ def create_rclone(
         on_config_change=on_config_change,
         stall_timeout=stall_minutes * 60,
         extra_args=extra_args,
+        host_keys=host_keys,
     )
+
+
+def entry_host_keys(options: Mapping[str, Any]) -> list[str]:
+    """Return the SFTP host keys pinned in an entry's options."""
+    try:
+        return parse_host_keys(options.get(CONF_HOST_KEY, ""))
+    except HostKeyError as err:
+        # Stored after the same check, so only a hand-edited entry gets here.
+        _LOGGER.warning("Ignoring the stored SFTP host key: %s", err)
+        return []
 
 
 def entry_flags(options: Mapping[str, Any]) -> list[str]:
@@ -111,6 +125,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
         on_config_change=store_config,
         stall_minutes=entry.options.get(CONF_STALL_TIMEOUT, DEFAULT_STALL_MINUTES),
         extra_args=entry_flags(entry.options),
+        host_keys=entry_host_keys(entry.options),
     )
     stored = entry.data[CONF_RCLONE_CONFIG]
     text = await hass.async_add_executor_job(rclone.restore_config, stored)
@@ -129,6 +144,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
             ) from err
         if err.config_invalid:
             raise setup_failed(hass, entry, "invalid_config", err.reason) from err
+        if err.host_key_rejected:
+            raise setup_failed(hass, entry, "host_key_rejected", err.reason) from err
         raise ConfigEntryNotReady(
             translation_domain=DOMAIN,
             translation_key="cannot_connect",
@@ -180,15 +197,7 @@ def setup_failed(
 ) -> ConfigEntryError:
     """Open a repair issue for a failure only the user can fix, and return the error."""
     # Not retried, so without the issue nothing would point the user at it.
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        setup_issue_id(entry),
-        is_fixable=False,
-        severity=ir.IssueSeverity.ERROR,
-        translation_key="setup_failed",
-        translation_placeholders={"title": entry.title, "error": error},
-    )
+    create_setup_issue(hass, entry, key, error)
     return ConfigEntryError(
         translation_domain=DOMAIN,
         translation_key=key,
@@ -196,10 +205,27 @@ def setup_failed(
     )
 
 
+def create_setup_issue(
+    hass: HomeAssistant, entry: RcloneConfigEntry, key: str, error: str
+) -> None:
+    """Open the repair issue for a location that can't work until the user acts."""
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        setup_issue_id(entry),
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key=(
+            "host_key_rejected" if key == "host_key_rejected" else "setup_failed"
+        ),
+        translation_placeholders={"title": entry.title, "error": error},
+    )
+
+
 def remove_stale_flow_configs(directory: Path) -> None:
-    """Delete config files left behind by config flow checks."""
+    """Delete config and known_hosts files left behind by config flow checks."""
     cutoff = time.time() - STALE_FLOW_CONFIG_AGE
-    for path in directory.glob("flow-*.conf"):
+    for path in directory.glob("flow-*"):
         with contextlib.suppress(OSError):
             if path.stat().st_mtime < cutoff:
                 path.unlink()

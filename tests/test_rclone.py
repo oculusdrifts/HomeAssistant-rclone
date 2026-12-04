@@ -19,6 +19,8 @@ from custom_components.rclone_backup.rclone import (
     newer_tokens,
 )
 
+from .conftest import _obscure, other_host_key, server_host_key
+
 
 def make_rclone(binary: str, tmp_path: Path, root: str, **kwargs) -> Rclone:
     rclone = Rclone(binary, tmp_path / "rclone.conf", "local", root, **kwargs)
@@ -298,7 +300,7 @@ async def test_retired_wrapper_hands_on_nothing(
         str(tmp_path / "remote"),
         on_config_change=changes.append,
     )
-    checker = rclone.with_extra_args(["--checkers", "2"])
+    checker = rclone.with_options(["--checkers", "2"], [])
     rclone.retire()
 
     updated = "[local]\ntype = local\nnounc = true\n"
@@ -624,3 +626,33 @@ def incomplete(path: Path, size: int) -> bool:
     # rclone writes in place on the local backend, so a stopped upload can
     # leave a shorter file. Cleaning it up is the backup agent's job.
     return not path.exists() or path.stat().st_size < size
+
+
+async def test_sftp_host_key_pinned(
+    rclone_binary: str, sftp_server: tuple[str, Path], tmp_path: Path
+) -> None:
+    address, root = sftp_server
+    host, port = address.split(":")
+    password = await _obscure(rclone_binary, "right")
+    rclone = Rclone(
+        rclone_binary,
+        tmp_path / "pinned.conf",
+        "s",
+        "Backups",
+        host_keys=[server_host_key(root)],
+    )
+    rclone.write_config(
+        f"[s]\ntype = sftp\nhost = {host}\nport = {port}\nuser = u\npass = {password}\n"
+    )
+    await rclone.mkdir()
+
+    impostor = rclone.with_options([], [other_host_key()])
+    with pytest.raises(RcloneError) as excinfo:
+        await impostor.list_files()
+    assert excinfo.value.host_key_rejected
+    assert not excinfo.value.auth_failed
+
+    # Each set of keys has its own file, and they go with the config.
+    assert len(list(tmp_path.glob("pinned.*.known_hosts"))) == 2
+    rclone.remove_config()
+    assert list(tmp_path.glob("pinned*")) == []

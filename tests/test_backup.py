@@ -15,6 +15,7 @@ from homeassistant.components.backup import (
     Folder,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -317,6 +318,26 @@ async def test_rejected_credentials_during_use_start_reauth(
 
     [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert flow["context"]["source"] == "reauth"
+
+
+@pytest.mark.usefixtures("setup_entry")
+async def test_rejected_host_key_during_use_opens_an_issue(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await get_agent(hass)
+    message = "CRITICAL: NewFs: ssh: handshake failed: knownhosts: key mismatch"
+    monkeypatch.setattr(agent._rclone, "list_files", rclone_fails("lsjson", message))
+
+    with pytest.raises(BackupAgentError, match="key mismatch"):
+        await agent.async_list_backups()
+
+    # Not a login problem: no reauth, an issue pointing at Configure.
+    assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    issue = ir.async_get(hass).async_get_issue(
+        DOMAIN, f"setup_failed_{agent.unique_id}"
+    )
+    assert issue is not None
+    assert issue.translation_key == "host_key_rejected"
 
 
 def listing(*names_and_sizes: tuple[str, int]) -> list[dict[str, object]]:

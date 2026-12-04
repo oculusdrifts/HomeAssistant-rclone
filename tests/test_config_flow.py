@@ -513,7 +513,7 @@ async def test_backup_started_during_the_check(
 
     rclone.active_operations = 0
     with patch(
-        "custom_components.rclone_backup.config_flow.RcloneOptionsFlow._async_check_flags",
+        "custom_components.rclone_backup.config_flow.RcloneOptionsFlow._async_check_options",
         side_effect=check_flags,
     ):
         result = await configure_options(

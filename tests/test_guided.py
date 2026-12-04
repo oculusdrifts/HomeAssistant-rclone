@@ -11,10 +11,13 @@ import pytest
 
 from custom_components.rclone_backup.config_flow import parse_remotes
 from custom_components.rclone_backup.const import (
+    CONF_EXTRA_FLAGS,
+    CONF_HOST_KEY,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
     CONF_REMOTE,
+    CONF_STALL_TIMEOUT,
     DOMAIN,
     SECTION_ADVANCED,
 )
@@ -27,7 +30,7 @@ from custom_components.rclone_backup.guided import (
 )
 from custom_components.rclone_backup.rclone import RcloneError
 
-from .conftest import WebDav
+from .conftest import WebDav, other_host_key, server_host_key
 
 TOKEN = '{"access_token":"a","token_type":"Bearer","refresh_token":"r","expiry":"2026-12-04T12:00:00Z"}'
 AUTHORIZE_OUTPUT = f"""Paste the following into your remote machine --->
@@ -173,7 +176,7 @@ async def test_sftp_key_is_one_line(hass: HomeAssistant, rclone_binary: str) -> 
     }
     with patch(
         "custom_components.rclone_backup.config_flow.async_check_remote",
-        side_effect=lambda hass, text, *args: text,
+        side_effect=lambda hass, text, *args, **kwargs: text,
     ):
         result = await run_step(hass, "sftp", form, rclone_binary)
 
@@ -237,7 +240,7 @@ async def test_token(
     form = {"provider": provider, "token": AUTHORIZE_OUTPUT, CONF_PATH: "Backups"}
     with patch(
         "custom_components.rclone_backup.config_flow.async_check_remote",
-        side_effect=lambda hass, text, *args: text,
+        side_effect=lambda hass, text, *args, **kwargs: text,
     ):
         result = await run_step(hass, "token", form, rclone_binary)
 
@@ -255,7 +258,7 @@ async def test_token_refused(hass: HomeAssistant, rclone_binary: str) -> None:
 
     with patch(
         "custom_components.rclone_backup.config_flow.async_check_remote",
-        side_effect=lambda hass, text, *args: text,
+        side_effect=lambda hass, text, *args, **kwargs: text,
     ):
         result = await again(
             hass, result, {**form, "token": AUTHORIZE_OUTPUT}, rclone_binary
@@ -272,10 +275,85 @@ async def test_filen(hass: HomeAssistant, rclone_binary: str) -> None:
     }
     with patch(
         "custom_components.rclone_backup.config_flow.async_check_remote",
-        side_effect=lambda hass, text, *args: text,
+        side_effect=lambda hass, text, *args, **kwargs: text,
     ):
         result = await run_step(hass, "filen", form, rclone_binary)
 
     config = result["data"][CONF_RCLONE_CONFIG]
     assert config.startswith("[filen]\ntype = filen\nemail = me@example.com\n")
     assert "secret" not in config
+
+
+def sftp_form(address: str) -> dict[str, Any]:
+    host, port = address.split(":")
+    return {
+        "host": host,
+        "port": int(port),
+        "username": "u",
+        "password": "right",
+        CONF_PATH: "Backups",
+    }
+
+
+async def test_sftp_host_key(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    address, root = sftp_server
+    form = sftp_form(address)
+
+    result = await run_step(
+        hass, "sftp", {**form, CONF_HOST_KEY: "not a key"}, rclone_binary
+    )
+    assert result["errors"] == {CONF_HOST_KEY: "invalid_host_key"}
+
+    result = await again(
+        hass, result, {**form, CONF_HOST_KEY: other_host_key()}, rclone_binary
+    )
+    assert result["errors"] == {"base": "host_key_rejected"}
+    assert "key mismatch" in result["description_placeholders"]["error"]
+
+    # As ssh-keyscan prints it.
+    key = server_host_key(root)
+    port = address.split(":")[1]
+    keyscan = f"# {address} SSH-2.0-rclone\n[127.0.0.1]:{port} {key}\n"
+    result = await again(hass, result, {**form, CONF_HOST_KEY: keyscan}, rclone_binary)
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    entry = result["result"]
+    assert entry.options == {CONF_HOST_KEY: key}
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data._host_keys == [key]
+
+
+async def test_sftp_host_key_in_options(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    address, root = sftp_server
+    result = await run_step(hass, "sftp", sftp_form(address), rclone_binary)
+    await hass.async_block_till_done()
+    entry = result["result"]
+    assert entry.options == {}
+    options = {CONF_EXTRA_FLAGS: "", CONF_STALL_TIMEOUT: 10}
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert CONF_HOST_KEY in [str(key) for key in result["data_schema"].schema]
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**options, CONF_HOST_KEY: "nope"}
+    )
+    assert result["errors"] == {CONF_HOST_KEY: "invalid_host_key"}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**options, CONF_HOST_KEY: other_host_key()}
+    )
+    assert result["errors"] == {"base": "host_key_rejected"}
+
+    key = server_host_key(root)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**options, CONF_HOST_KEY: key}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_HOST_KEY] == key
+    assert entry.runtime_data._host_keys == [key]
+    await entry.runtime_data.list_files()

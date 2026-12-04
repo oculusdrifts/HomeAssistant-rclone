@@ -83,7 +83,7 @@ to have the integration download rclone.
 | Form | Fields |
 |---|---|
 | Paste config | **rclone config**: the output of `rclone config show <name>`, with every remote it builds on. **Remote**: which one to use, if there's more than one. |
-| SFTP server | **Host**, **Port** (22 unless the server says otherwise), **Username**, and a **Password**, a **Private key** (the whole PEM file) or both. **Key passphrase** only if the key is encrypted. |
+| SFTP server | **Host**, **Port** (22 unless the server says otherwise), **Username**, and a **Password**, a **Private key** (the whole PEM file) or both. **Key passphrase** only if the key is encrypted. **Host key** (optional): the server's public key, so rclone refuses any other server. |
 | WebDAV | **URL** (for Nextcloud, `https://<server>/remote.php/dav/files/<user>`), **Server** (Nextcloud, ownCloud, Fastmail, or Other for anything else), **Username** and **Password** (an app password where the server has them). |
 | S3-compatible storage | **Provider**, **Access key ID**, **Secret access key**, **Endpoint** (empty for AWS) and **Region** (AWS only: the bucket's region, such as `eu-west-2`). The folder starts with the bucket name. |
 | Filen | **Email**, **Password** and **API key**. |
@@ -91,9 +91,13 @@ to have the integration download rclone.
 
 Some things to know about the forms:
 
-- **SFTP** takes a password, a private key, or both. rclone doesn't check the
-  server's host key unless the config has a `known_hosts_file`, so on a network you
-  don't trust, set the remote up with `rclone config` and paste it instead.
+- **SFTP** takes a password, a private key, or both. Give the server's **Host key**
+  too: without it rclone accepts whatever key the server presents, so anything
+  that can intercept the connection could pose as the server and receive the
+  backups and the password. Get the key with `ssh-keyscan -t ed25519 <server>`
+  (paste the line it prints), or copy `/etc/ssh/ssh_host_ed25519_key.pub` from the
+  server. Lines for several key types are fine. It can be added or changed later
+  under **Configure**.
 - **S3**: the folder is the bucket followed by a path inside it, such as
   `my-bucket/HomeAssistant/Backups`. The bucket is created if it doesn't exist and
   the key is allowed to. Keys are stored as they are, since rclone doesn't obscure
@@ -142,6 +146,10 @@ Configure**:
   that run a program (such as SFTP's `ssh`), so treat it like any other admin
   setting: only administrators can add or change a location.
 - **Stop rclone after no progress for**: 10 minutes by default. See below.
+- **SFTP host key**, for locations on an SFTP server: as on the SFTP form. rclone
+  is run once with it before it's saved, so a key the server doesn't have is
+  caught straight away. It applies to every SFTP remote in the location's config
+  and takes the place of a `known_hosts_file` set there.
 
 ## How it works
 
@@ -249,6 +257,11 @@ Install this integration and add the same remote first, then restore from it und
   exception for it and the server. SSH rate limits on the server itself
   (fail2ban, CSF, `ufw limit`) do the same. [Issue 15](https://github.com/oculusdrifts/HomeAssistant-rclone/issues/15)
   has the details.
+- **"knownhosts: key mismatch".** The SFTP server presented a host key other than
+  the one set for the location, so nothing is sent to it and Home Assistant shows
+  a repair. If the server's key has changed (after a reinstall, say), set the new
+  one under **Configure**. If it hasn't, find out what's answering in its place
+  before changing anything.
 - **Setup failed and isn't retried.** Something only you can change: there's no
   rclone download for this machine, the **rclone binary** set under Advanced
   isn't a program, or rclone doesn't know a backend in the config or one of the

@@ -9,7 +9,9 @@
       "already_configured": "Another location already uses this remote and folder.",
       "cannot_connect": "rclone couldn't use the remote: {error}",
       "credentials_required": "Give a password or a private key.",
+      "host_key_rejected": "The server's host key isn't the one given: {error}",
       "invalid_config": "This doesn't look like rclone config. Each remote starts with a line like [name].",
+      "invalid_host_key": "That isn't a public key. Paste the lines ssh-keyscan prints, or the server's .pub file, such as ssh-ed25519 AAAAC3Nza…",
       "invalid_token": "That isn't the token rclone authorize prints. Paste the block of JSON it shows, which includes an access_token.",
       "invalid_url": "Enter the full URL, starting with https or http.",
       "invalid_value": "One of the values has a line break in it.",
@@ -140,6 +142,7 @@
       "sftp": {
         "data": {
           "host": "Host",
+          "host_key": "Host key",
           "key_passphrase": "Key passphrase",
           "password": "Password",
           "path": "Folder",
@@ -149,6 +152,7 @@
         },
         "data_description": {
           "host": "Name or IP address of the server.",
+          "host_key": "Optional. The server's public key, as ssh-keyscan -t ed25519 prints it for the server or as in its /etc/ssh/ssh_host_ed25519_key.pub. With it, rclone refuses a server presenting any other key. Without it, any key is accepted.",
           "key_passphrase": "Only if the key is encrypted.",
           "password": "Can be left empty when logging in with a private key.",
           "path": "Relative to the user's home folder unless it starts with /. It's created if it doesn't exist.",
@@ -244,6 +248,9 @@
     "cannot_connect": {
       "message": "rclone couldn't use the remote: {error}"
     },
+    "host_key_rejected": {
+      "message": "The SFTP server's host key isn't the one set for this location: {error}. If the server's key has changed, set the new one under Configure."
+    },
     "invalid_config": {
       "message": "rclone can't use this location's config or extra flags: {error}. Change them under Reconfigure or Configure."
     },
@@ -252,6 +259,10 @@
     }
   },
   "issues": {
+    "host_key_rejected": {
+      "title": "rclone Backup location {title} doesn't trust its SFTP server",
+      "description": "The server presented a host key other than the one set for this location ({error}), so nothing is sent to it.\n\nIf the server's key has changed (after a reinstall, say), open the location under Settings → Devices & services → rclone Backup and set the new key under Configure. If it hasn't, something between Home Assistant and the server may be posing as it."
+    },
     "setup_failed": {
       "title": "rclone Backup location {title} can't start",
       "description": "{error}\n\nThis won't fix itself. Open the location under Settings → Devices & services → rclone Backup and use Reconfigure to change its config, folder or rclone binary, or Configure to change its extra flags."
@@ -262,7 +273,9 @@
       "cannot_connect": "rclone couldn't use the remote with these flags: {error}",
       "flag_needs_value": "{flag} needs a value.",
       "flag_not_allowed": "{flag} can't be set here. The README lists the flags that can.",
+      "host_key_rejected": "The server's host key isn't the one given: {error}",
       "invalid_flags": "The flags couldn't be read: {flag}",
+      "invalid_host_key": "That isn't a public key. Paste the lines ssh-keyscan prints, or the server's .pub file, such as ssh-ed25519 AAAAC3Nza…",
       "rclone_unavailable": "rclone isn't available: {error}",
       "transfer_in_progress": "A backup is being uploaded to, downloaded from or deleted at this location. Try again once it has finished."
     },
@@ -270,10 +283,12 @@
       "init": {
         "data": {
           "extra_flags": "Extra rclone flags",
+          "host_key": "SFTP host key",
           "stall_timeout": "Stop rclone after no progress for"
         },
         "data_description": {
           "extra_flags": "For example --bwlimit 2M or --drime-chunk-size 16M. Only flags that tune transfers are accepted.",
+          "host_key": "The server's public key, as ssh-keyscan prints it. rclone refuses a server presenting any other key. Leave empty to accept any key.",
           "stall_timeout": "If rclone takes in or sends out no data for this long, it's stopped and the backup fails."
         },
         "title": "rclone options"

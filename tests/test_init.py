@@ -8,16 +8,22 @@ from unittest.mock import patch
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.rclone_backup import entry_flags, entry_host_keys
 from custom_components.rclone_backup.binary import RcloneBinaryError
 from custom_components.rclone_backup.const import (
+    CONF_EXTRA_FLAGS,
+    CONF_HOST_KEY,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
+    CONF_RCLONE_PATH,
+    CONF_REMOTE,
     DOMAIN,
 )
 
-from .conftest import LOCAL_CONFIG
+from .conftest import LOCAL_CONFIG, _obscure, other_host_key, server_host_key
 from .test_rclone import NEW_TOKEN, OLD_TOKEN
 
 
@@ -69,16 +75,19 @@ async def test_stale_flow_configs_removed(
     directory = config_dir / ".cache" / DOMAIN / "config"
     directory.mkdir(parents=True)
     stale, current = directory / "flow-a.conf", directory / "flow-b.conf"
-    stale.write_text(LEFTOVER)
-    current.write_text(LEFTOVER)
+    stale_hosts = directory / "flow-a.0123456789abcdef.known_hosts"
+    for path in (stale, current, stale_hosts):
+        path.write_text(LEFTOVER)
     two_hours_ago = time.time() - 7200
     os.utime(stale, (two_hours_ago, two_hours_ago))
+    os.utime(stale_hosts, (two_hours_ago, two_hours_ago))
     config_entry.add_to_hass(hass)
 
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
 
     assert not stale.exists()
+    assert not stale_hosts.exists()
     # Possibly a check that's running now.
     assert current.exists()
 
@@ -216,3 +225,54 @@ async def test_newer_token_on_disk_is_kept(
 
     assert config_entry.data[CONF_RCLONE_CONFIG] == on_disk
     assert copy.read_text() == on_disk
+
+
+async def test_error_when_host_key_rejected(
+    hass: HomeAssistant, sftp_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    address, root = sftp_server
+    host, port = address.split(":")
+    password = await _obscure(rclone_binary, "right")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="sftp:Backups",
+        data={
+            CONF_RCLONE_CONFIG: (
+                f"[sftp]\ntype = sftp\nhost = {host}\nport = {port}\n"
+                f"user = u\npass = {password}\n"
+            ),
+            CONF_REMOTE: "sftp",
+            CONF_PATH: "Backups",
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+        options={CONF_HOST_KEY: other_host_key()},
+    )
+    entry.add_to_hass(hass)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    # Not a login problem, so no reauth: an issue pointing at Configure.
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert "Configure" in entry.reason
+    assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    issue_id = f"setup_failed_{entry.entry_id}"
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == "host_key_rejected"
+
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_HOST_KEY: server_host_key(root)}
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+def test_unusable_stored_options_are_ignored(caplog: pytest.LogCaptureFixture) -> None:
+    # Only a hand-edited entry, or a newer version's, holds these.
+    assert entry_host_keys({CONF_HOST_KEY: "not a key"}) == []
+    assert entry_flags({CONF_EXTRA_FLAGS: "--config /tmp/x"}) == []
+    assert "Ignoring the stored SFTP host key" in caplog.text
+    assert "Ignoring extra rclone flags" in caplog.text
