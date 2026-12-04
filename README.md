@@ -84,6 +84,9 @@ config you paste.
 - **Drime:** deleted backups go to the Drime trash and still count against your
   storage, and rclone can't empty it. To delete backups for good instead, add
   `hard_delete = true` to the remote's section in the config you paste.
+- **Filen:** deleted backups go to the Filen trash, and rclone has no option to
+  delete them for good. Empty the trash in Filen's apps if you need the space;
+  `rclone cleanup` would empty the whole trash, not just backups.
 
 ## Encryption
 
