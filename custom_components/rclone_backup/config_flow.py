@@ -243,6 +243,9 @@ def location_data(
     return data
 
 
+NEXTCLOUD_URL = "https://cloud.example.com/remote.php/dav/files/USERNAME"
+
+
 class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
     """Add an rclone remote as a backup location."""
 
@@ -315,7 +318,12 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Build the remote's config from a form, then check and add it."""
         errors: dict[str, str] = {}
-        placeholders = {"version": RCLONE_VERSION, "error": ""}
+        placeholders = {
+            "version": RCLONE_VERSION,
+            "error": "",
+            # hassfest keeps URLs out of the translation strings.
+            "nextcloud_url": NEXTCLOUD_URL,
+        }
 
         if user_input is not None:
             _, _, path, rclone_path = read_location(user_input)

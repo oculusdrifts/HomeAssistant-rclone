@@ -11,7 +11,7 @@
       "credentials_required": "Give a password or a private key.",
       "invalid_config": "This doesn't look like rclone config. Each remote starts with a line like [name].",
       "invalid_token": "That isn't the token rclone authorize prints. Paste the block of JSON it shows, which includes an access_token.",
-      "invalid_url": "Enter the full URL, starting with https:// or http://.",
+      "invalid_url": "Enter the full URL, starting with https or http.",
       "invalid_value": "One of the values has a line break in it.",
       "no_remotes": "No remotes found in the config.",
       "rclone_unavailable": "rclone isn't available: {error}",
@@ -207,7 +207,7 @@
         "data_description": {
           "password": "Use an app password where the server offers them.",
           "path": "Folder on the remote for backups. It's created if it doesn't exist.",
-          "url": "For Nextcloud, something like https://cloud.example.com/remote.php/dav/files/USERNAME."
+          "url": "For Nextcloud, something like {nextcloud_url}."
         },
         "sections": {
           "advanced": {
