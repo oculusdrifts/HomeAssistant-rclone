@@ -1,0 +1,42 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "This remote and folder are already set up."
+    },
+    "error": {
+      "cannot_connect": "rclone couldn't use the remote: {error}",
+      "invalid_config": "This doesn't look like rclone config. Each remote starts with a line like [name].",
+      "no_remotes": "No remotes found in the config.",
+      "rclone_unavailable": "rclone isn't available: {error}",
+      "remote_not_found": "That remote isn't in the config.",
+      "remote_required": "The config has more than one remote. Enter the one to use."
+    },
+    "step": {
+      "user": {
+        "data": {
+          "path": "Folder",
+          "rclone_config": "rclone config",
+          "remote": "Remote"
+        },
+        "data_description": {
+          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
+          "rclone_config": "The remote's section from rclone.conf, starting with its [name] line. Include any remotes it builds on, such as the one under a crypt remote.",
+          "remote": "Name of the remote to use. Can be left empty if the config has only one."
+        },
+        "description": "Set up the remote with `rclone config` on any computer, then print it with `rclone config show <name>` and paste it below.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "Add an rclone remote"
+      }
+    }
+  }
+}

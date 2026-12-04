@@ -1,0 +1,12 @@
+{
+  "domain": "rclone_backup",
+  "name": "rclone Backup",
+  "codeowners": ["@oculusdrifts"],
+  "config_flow": true,
+  "documentation": "https://github.com/oculusdrifts/HomeAssistant-rclone",
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/oculusdrifts/HomeAssistant-rclone/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
