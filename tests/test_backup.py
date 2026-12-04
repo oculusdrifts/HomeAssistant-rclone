@@ -24,6 +24,15 @@ from custom_components.rclone_backup.backup import (
     async_get_backup_agents,
     backup_filenames,
 )
+from custom_components.rclone_backup.const import (
+    CONF_PATH,
+    CONF_RCLONE_CONFIG,
+    CONF_RCLONE_PATH,
+    CONF_REMOTE,
+    DOMAIN,
+)
+
+from .conftest import WebDav
 
 
 def make_backup(size: int, name: str = "Automatic backup 2026.12.0") -> AgentBackup:
@@ -263,3 +272,32 @@ async def test_sweep_leftovers(hass: HomeAssistant, remote_dir: Path) -> None:
     assert sorted(path.name for path in remote_dir.iterdir()) == sorted(
         [archive, metadata, *others, "Running_2026-12-04_05.29_55555555.tar"]
     )
+
+
+async def test_rejected_credentials_during_use_start_reauth(
+    hass: HomeAssistant, webdav: WebDav, rclone_binary: str
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_RCLONE_CONFIG: webdav.config("right"),
+            CONF_REMOTE: "dav",
+            CONF_PATH: "Backups",
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    agent = await get_agent(hass)
+    # Stand in for the password being changed on the server.
+    await hass.async_add_executor_job(
+        entry.runtime_data.write_config, webdav.config("wrong")
+    )
+
+    with pytest.raises(BackupAgentError, match="401"):
+        await agent.async_list_backups()
+    await hass.async_block_till_done()
+
+    [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert flow["context"]["source"] == "reauth"

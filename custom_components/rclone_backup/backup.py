@@ -53,7 +53,7 @@ async def async_get_backup_agents(
 ) -> list[BackupAgent]:
     """Return one backup agent per configured remote."""
     entries: list[RcloneConfigEntry] = hass.config_entries.async_loaded_entries(DOMAIN)
-    return [RcloneBackupAgent(entry) for entry in entries]
+    return [RcloneBackupAgent(hass, entry) for entry in entries]
 
 
 @callback
@@ -97,9 +97,11 @@ class RcloneBackupAgent(BackupAgent):
 
     domain = DOMAIN
 
-    def __init__(self, entry: RcloneConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: RcloneConfigEntry) -> None:
         """Set up the agent for one config entry."""
         super().__init__()
+        self._hass = hass
+        self._entry = entry
         self._rclone: Rclone = entry.runtime_data
         self.name = entry.title
         self.unique_id = entry.entry_id
@@ -135,7 +137,7 @@ class RcloneBackupAgent(BackupAgent):
             await self._rclone.write_file(metadata, json.dumps(document).encode())
         except RcloneError as err:
             await self._delete_quietly(archive)
-            raise BackupAgentError(f"Failed to upload backup: {err.reason}") from err
+            raise self._agent_error("upload", err) from err
         except Exception:
             # The backup stream itself failed part way through.
             await self._delete_quietly(archive)
@@ -156,7 +158,7 @@ class RcloneBackupAgent(BackupAgent):
             async for chunk in self._rclone.download(archive):
                 yield chunk
         except RcloneError as err:
-            raise BackupAgentError(f"Failed to download backup: {err.reason}") from err
+            raise self._agent_error("download", err) from err
 
     @override
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
@@ -169,7 +171,7 @@ class RcloneBackupAgent(BackupAgent):
             await self._delete_if_present(stored.archive)
             await self._delete_if_present(stored.metadata)
         except RcloneError as err:
-            raise BackupAgentError(f"Failed to delete backup: {err.reason}") from err
+            raise self._agent_error("delete", err) from err
         finally:
             self._cache_expires = 0.0
 
@@ -196,7 +198,7 @@ class RcloneBackupAgent(BackupAgent):
             files = await self._rclone.list_files()
             documents = await self._rclone.read_files(f"*{METADATA_SUFFIX}")
         except RcloneError as err:
-            raise BackupAgentError(f"Failed to list backups: {err.reason}") from err
+            raise self._agent_error("list", err) from err
 
         names = {file["Name"] for file in files}
         backups: dict[str, StoredBackup] = {}
@@ -241,6 +243,12 @@ class RcloneBackupAgent(BackupAgent):
                 continue
             _LOGGER.info("Removing %s, left over from an unfinished upload", name)
             await self._delete_quietly(name)
+
+    def _agent_error(self, action: str, err: RcloneError) -> BackupAgentError:
+        if err.auth_failed:
+            # Ask for fresh credentials. Does nothing if already asking.
+            self._entry.async_start_reauth(self._hass)
+        return BackupAgentError(f"Failed to {action} backups: {err.reason}")
 
     async def _delete_if_present(self, name: str) -> None:
         try:

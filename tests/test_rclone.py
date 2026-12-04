@@ -57,6 +57,57 @@ async def test_last_log_line(stderr: str, expected: str) -> None:
     assert last_log_line(stderr) == expected
 
 
+@pytest.mark.parametrize(
+    ("stderr", "auth_failed"),
+    [
+        # Messages rclone 1.76.0 printed for rejected credentials.
+        (
+            'CRITICAL: Failed to create file system for "w:": read metadata failed: '
+            "401 Unauthorized: 401 Unauthorized",
+            True,
+        ),
+        (
+            "ERROR : error listing: operation error S3: ListObjectsV2, https response "
+            "error StatusCode: 403, api error InvalidAccessKeyId: The Access Key Id "
+            "you provided does not exist in our records.",
+            True,
+        ),
+        ("ERROR : api error SignatureDoesNotMatch: The request signature", True),
+        ("ERROR : error listing: invalid_access_token/", True),
+        (
+            "CRITICAL: couldn't list files: pcloud error: Invalid 'access_token' "
+            "provided. (2094)",
+            True,
+        ),
+        (
+            "CRITICAL: couldn't fetch token: invalid_grant: maybe token expired? - "
+            'try refreshing with "rclone config reconnect drive:"',
+            True,
+        ),
+        (
+            "getMasterKeys: failed to get master keys: response error: Invalid API "
+            "key. invalid_params",
+            True,
+        ),
+        # And ones that mean the remote couldn't be reached.
+        (
+            'read metadata failed: Propfind "http://127.0.0.1:18099/x": dial tcp '
+            "127.0.0.1:18099: connect: connection refused",
+            False,
+        ),
+        ("dial tcp: lookup no-such-host.invalid on 10.0.0.1:53: no such host", False),
+        (
+            'couldn\'t fetch token: Post "https://oauth2.googleapis.com/token": dial '
+            "tcp: i/o timeout: maybe token expired? - try refreshing",
+            False,
+        ),
+        ("NewFs: couldn't connect SSH: dial tcp 127.0.0.1:22: i/o timeout", False),
+    ],
+)
+async def test_auth_failed(stderr: str, auth_failed: bool) -> None:
+    assert RcloneError("lsjson", 1, stderr).auth_failed is auth_failed
+
+
 async def test_upload_download_round_trip(rclone_binary: str, tmp_path: Path) -> None:
     rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
     await rclone.mkdir()

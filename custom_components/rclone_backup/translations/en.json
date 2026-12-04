@@ -1,9 +1,12 @@
 {
   "config": {
     "abort": {
-      "already_configured": "This remote and folder are already set up."
+      "already_configured": "This remote and folder are already set up.",
+      "reauth_successful": "The new credentials work. The location is back in use.",
+      "reconfigure_successful": "The location has been updated."
     },
     "error": {
+      "already_configured": "Another location already uses this remote and folder.",
       "cannot_connect": "rclone couldn't use the remote: {error}",
       "invalid_config": "This doesn't look like rclone config. Each remote starts with a line like [name].",
       "no_remotes": "No remotes found in the config.",
@@ -12,6 +15,41 @@
       "remote_required": "The config has more than one remote. Enter the one to use."
     },
     "step": {
+      "reauth_confirm": {
+        "data": {
+          "rclone_config": "rclone config"
+        },
+        "data_description": {
+          "rclone_config": "The remote's section from rclone.conf, starting with its [name] line. Include any remotes it builds on, such as the one under a crypt remote."
+        },
+        "description": "The remote turned down the credentials in its config. Run `rclone config reconnect {remote}:` (for providers that sign in through a web page) or `rclone config` on any computer, then paste the output of `rclone config show {remote}` below.",
+        "title": "New credentials for {remote}"
+      },
+      "reconfigure": {
+        "data": {
+          "path": "Folder",
+          "rclone_config": "rclone config",
+          "remote": "Remote"
+        },
+        "data_description": {
+          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
+          "rclone_config": "Leave empty to keep the config already stored. To replace it, paste the new output of `rclone config show`.",
+          "remote": "Name of the remote to use. Can be left empty if the config has only one."
+        },
+        "description": "Changing the remote or folder doesn't move backups that are already there. They stay where they are and stop showing up in the backup list.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "Change this location"
+      },
       "user": {
         "data": {
           "path": "Folder",

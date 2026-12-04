@@ -51,6 +51,22 @@ the sections for every remote it uses and enter the name of the one to back up t
 
 Add the integration again for each remote or folder you want as a separate location.
 
+### Changing a location
+
+**Reconfigure** on the location's entry changes its remote, folder, rclone binary or
+pasted config. Leave the config empty to keep the one already stored. Backups
+already in the old folder aren't moved: they stay there and drop out of the
+backup list.
+
+### When credentials stop working
+
+If the remote turns down the credentials (an expired token, a changed password,
+a revoked key), Home Assistant shows a repair asking for them again. Run
+`rclone config reconnect <name>:` or `rclone config` on a computer, then paste the
+new `rclone config show <name>` output. rclone words these errors differently
+for each backend, so the integration recognises the common ones; anything else
+is treated as the remote being unreachable and retried.
+
 ## Options
 
 Each location has options under **Settings → Devices & services → rclone Backup →

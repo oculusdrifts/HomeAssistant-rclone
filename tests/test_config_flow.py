@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-from homeassistant.config_entries import SOURCE_USER
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 import pytest
@@ -20,7 +20,7 @@ from custom_components.rclone_backup.const import (
     SECTION_ADVANCED,
 )
 
-from .conftest import LOCAL_CONFIG
+from .conftest import LOCAL_CONFIG, WebDav
 
 
 def form(config: str, remote: str, path: str, rclone_path: str = "") -> dict[str, Any]:
@@ -177,3 +177,126 @@ async def test_options_refused(
     placeholders = result["description_placeholders"]
     assert detail in placeholders["flag"] + placeholders["error"]
     assert setup_entry.options == {}
+
+
+def dav_entry(webdav: WebDav, rclone_binary: str, password: str) -> MockConfigEntry:
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="dav:Backups",
+        data={
+            CONF_RCLONE_CONFIG: webdav.config(password),
+            CONF_REMOTE: "dav",
+            CONF_PATH: "Backups",
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+    )
+
+
+async def test_rejected_credentials_start_reauth(
+    hass: HomeAssistant, webdav: WebDav, rclone_binary: str
+) -> None:
+    entry = dav_entry(webdav, rclone_binary, "wrong")
+    entry.add_to_hass(hass)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert flow["context"]["source"] == "reauth"
+    assert flow["step_id"] == "reauth_confirm"
+
+    # Still the wrong password: the form says why.
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {CONF_RCLONE_CONFIG: webdav.config("wrong")}
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert "401" in result["description_placeholders"]["error"]
+
+    # A config without the remote is turned down before rclone runs.
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {CONF_RCLONE_CONFIG: LOCAL_CONFIG}
+    )
+    assert result["errors"] == {CONF_REMOTE: "remote_not_found"}
+
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {CONF_RCLONE_CONFIG: webdav.config("right")}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.data[CONF_RCLONE_CONFIG] == webdav.config("right")
+    assert entry.state is ConfigEntryState.LOADED
+    assert (webdav.root / "Backups").is_dir()
+
+
+async def test_unreachable_remote_retries_without_reauth(
+    hass: HomeAssistant, webdav: WebDav, rclone_binary: str
+) -> None:
+    entry = dav_entry(webdav, rclone_binary, "right")
+    entry.add_to_hass(hass)
+    entry_data = {**entry.data}
+    entry_data[CONF_RCLONE_CONFIG] = entry_data[CONF_RCLONE_CONFIG].replace(
+        webdav.url, "http://127.0.0.1:9"
+    )
+    hass.config_entries.async_update_entry(entry, data=entry_data)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+
+async def start_reconfigure(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> dict[str, Any]:
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+    return result
+
+
+async def test_reconfigure_folder(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, tmp_path: Path
+) -> None:
+    result = await start_reconfigure(hass, setup_entry)
+    new_dir = tmp_path / "elsewhere"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        form("", "", str(new_dir), setup_entry.data[CONF_RCLONE_PATH]),
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    # The stored config was kept, since none was pasted.
+    assert setup_entry.data[CONF_RCLONE_CONFIG] == LOCAL_CONFIG
+    assert setup_entry.data[CONF_PATH] == str(new_dir)
+    assert setup_entry.title == f"local:{new_dir}"
+    assert new_dir.is_dir()
+    assert setup_entry.state is ConfigEntryState.LOADED
+
+
+async def test_reconfigure_errors(
+    hass: HomeAssistant, setup_entry: MockConfigEntry, tmp_path: Path
+) -> None:
+    other = MockConfigEntry(
+        domain=DOMAIN,
+        data={**setup_entry.data, CONF_PATH: str(tmp_path / "taken")},
+    )
+    other.add_to_hass(hass)
+    binary = setup_entry.data[CONF_RCLONE_PATH]
+    result = await start_reconfigure(hass, setup_entry)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], form("", "", str(tmp_path / "taken"), binary)
+    )
+    assert result["errors"] == {"base": "already_configured"}
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], form("", "nowhere", str(tmp_path / "x"), binary)
+    )
+    assert result["errors"] == {CONF_REMOTE: "remote_not_found"}

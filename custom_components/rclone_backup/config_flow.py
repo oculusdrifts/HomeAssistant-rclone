@@ -1,6 +1,6 @@
 """Config flow for the rclone Backup integration."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import configparser
 from typing import Any, override
 from uuid import uuid4
@@ -26,7 +26,7 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
 )
 
-from . import create_rclone
+from . import create_rclone, entry_flags
 from .binary import RCLONE_VERSION, RcloneBinaryError, async_get_rclone_binary
 from .const import (
     CONF_EXTRA_FLAGS,
@@ -85,19 +85,67 @@ async def async_check_remote(
     return rclone.config_text or text
 
 
-USER_SCHEMA = vol.Schema(
-    {
-        vol.Required(CONF_RCLONE_CONFIG): TextSelector(
-            TextSelectorConfig(multiline=True)
-        ),
-        vol.Optional(CONF_REMOTE, default=""): str,
-        vol.Required(CONF_PATH, default=DEFAULT_PATH): str,
-        vol.Required(SECTION_ADVANCED): section(
-            vol.Schema({vol.Optional(CONF_RCLONE_PATH, default=""): str}),
-            {"collapsed": True},
-        ),
-    }
+def choose_remote(text: str, remote: str) -> tuple[str, dict[str, str]]:
+    """Return the remote to use from the config text, and any form errors."""
+    try:
+        remotes = parse_remotes(text)
+    except configparser.Error:
+        return remote, {CONF_RCLONE_CONFIG: "invalid_config"}
+    if not remotes:
+        return remote, {CONF_RCLONE_CONFIG: "no_remotes"}
+    if not remote:
+        if len(remotes) > 1:
+            return remote, {CONF_REMOTE: "remote_required"}
+        return remotes[0], {}
+    if remote not in remotes:
+        return remote, {CONF_REMOTE: "remote_not_found"}
+    return remote, {}
+
+
+def location_schema(config_required: bool) -> vol.Schema:
+    """Return the form for the config, remote and folder."""
+    config_key = vol.Required if config_required else vol.Optional
+    return vol.Schema(
+        {
+            config_key(CONF_RCLONE_CONFIG): TextSelector(
+                TextSelectorConfig(multiline=True)
+            ),
+            vol.Optional(CONF_REMOTE, default=""): str,
+            vol.Required(CONF_PATH, default=DEFAULT_PATH): str,
+            vol.Required(SECTION_ADVANCED): section(
+                vol.Schema({vol.Optional(CONF_RCLONE_PATH, default=""): str}),
+                {"collapsed": True},
+            ),
+        }
+    )
+
+
+USER_SCHEMA = location_schema(config_required=True)
+# Left empty, the config already stored is kept. It holds credentials, so
+# it isn't shown again.
+RECONFIGURE_SCHEMA = location_schema(config_required=False)
+REAUTH_SCHEMA = vol.Schema(
+    {vol.Required(CONF_RCLONE_CONFIG): TextSelector(TextSelectorConfig(multiline=True))}
 )
+
+
+def read_location(user_input: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return the config text, remote, folder and rclone path from a form."""
+    text = user_input.get(CONF_RCLONE_CONFIG, "").strip()
+    remote = user_input.get(CONF_REMOTE, "").strip().removesuffix(":")
+    path = user_input[CONF_PATH].strip().rstrip("/")
+    rclone_path = user_input.get(SECTION_ADVANCED, {}).get(CONF_RCLONE_PATH, "").strip()
+    return text + "\n" if text else "", remote, path, rclone_path
+
+
+def location_data(
+    text: str, remote: str, path: str, rclone_path: str
+) -> dict[str, str]:
+    """Return config entry data for a checked location."""
+    data = {CONF_RCLONE_CONFIG: text, CONF_REMOTE: remote, CONF_PATH: path}
+    if rclone_path:
+        data[CONF_RCLONE_PATH] = rclone_path
+    return data
 
 
 class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -114,26 +162,8 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
         placeholders = {"version": RCLONE_VERSION, "error": ""}
 
         if user_input is not None:
-            text = user_input[CONF_RCLONE_CONFIG].strip() + "\n"
-            remote = user_input.get(CONF_REMOTE, "").strip().removesuffix(":")
-            path = user_input[CONF_PATH].strip().rstrip("/")
-            advanced = user_input.get(SECTION_ADVANCED, {})
-            rclone_path = advanced.get(CONF_RCLONE_PATH, "").strip()
-
-            try:
-                remotes = parse_remotes(text)
-            except configparser.Error:
-                errors[CONF_RCLONE_CONFIG] = "invalid_config"
-            else:
-                if not remotes:
-                    errors[CONF_RCLONE_CONFIG] = "no_remotes"
-                elif not remote and len(remotes) > 1:
-                    errors[CONF_REMOTE] = "remote_required"
-                elif not remote:
-                    remote = remotes[0]
-                elif remote not in remotes:
-                    errors[CONF_REMOTE] = "remote_not_found"
-
+            text, remote, path, rclone_path = read_location(user_input)
+            remote, errors = choose_remote(text, remote)
             if not errors:
                 self._async_abort_entries_match({CONF_REMOTE: remote, CONF_PATH: path})
                 result = await async_check_remote(
@@ -142,18 +172,111 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                 if isinstance(result, tuple):
                     errors["base"], placeholders["error"] = result
                 else:
-                    data = {
-                        CONF_RCLONE_CONFIG: result,
-                        CONF_REMOTE: remote,
-                        CONF_PATH: path,
-                    }
-                    if rclone_path:
-                        data[CONF_RCLONE_PATH] = rclone_path
-                    return self.async_create_entry(title=f"{remote}:{path}", data=data)
+                    return self.async_create_entry(
+                        title=f"{remote}:{path}",
+                        data=location_data(result, remote, path, rclone_path),
+                    )
 
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, user_input),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    @override
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Start asking for fresh credentials."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the remote's config again, with working credentials."""
+        entry = self._get_reauth_entry()
+        remote = entry.data[CONF_REMOTE]
+        errors: dict[str, str] = {}
+        placeholders = {"remote": remote, "error": ""}
+
+        if user_input is not None:
+            text = user_input[CONF_RCLONE_CONFIG].strip() + "\n"
+            remote, errors = choose_remote(text, remote)
+            if not errors:
+                result = await async_check_remote(
+                    self.hass,
+                    text,
+                    remote,
+                    entry.data[CONF_PATH],
+                    entry.data.get(CONF_RCLONE_PATH),
+                    entry_flags(entry.options),
+                )
+                if isinstance(result, tuple):
+                    errors["base"], placeholders["error"] = result
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry, data_updates={CONF_RCLONE_CONFIG: result}
+                    )
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=REAUTH_SCHEMA,
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the config, remote, folder or rclone binary of a location."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        placeholders = {"version": RCLONE_VERSION, "error": ""}
+
+        if user_input is not None:
+            text, remote, path, rclone_path = read_location(user_input)
+            text = text or entry.data[CONF_RCLONE_CONFIG]
+            remote, errors = choose_remote(text, remote)
+            if not errors and any(
+                other.data[CONF_REMOTE] == remote and other.data[CONF_PATH] == path
+                for other in self._async_current_entries(include_ignore=False)
+                if other.entry_id != entry.entry_id
+            ):
+                errors["base"] = "already_configured"
+            if not errors:
+                result = await async_check_remote(
+                    self.hass,
+                    text,
+                    remote,
+                    path,
+                    rclone_path,
+                    entry_flags(entry.options),
+                )
+                if isinstance(result, tuple):
+                    errors["base"], placeholders["error"] = result
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        title=f"{remote}:{path}",
+                        data=location_data(result, remote, path, rclone_path),
+                    )
+            # The config text isn't shown again.
+            user_input = {**user_input, CONF_RCLONE_CONFIG: ""}
+        else:
+            user_input = {
+                CONF_REMOTE: entry.data[CONF_REMOTE],
+                CONF_PATH: entry.data[CONF_PATH],
+                SECTION_ADVANCED: {
+                    CONF_RCLONE_PATH: entry.data.get(CONF_RCLONE_PATH, "")
+                },
+            }
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                RECONFIGURE_SCHEMA, user_input
+            ),
             errors=errors,
             description_placeholders=placeholders,
         )

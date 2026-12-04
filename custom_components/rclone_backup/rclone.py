@@ -37,6 +37,27 @@ _SEPARATOR = "\x1e"
 # Strips "2026/12/04 10:00:00 ERROR : " style prefixes from rclone's log lines.
 _LOG_PREFIX = re.compile(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (?:[A-Z]+ ?: )?")
 
+# Messages that mean the remote turned the credentials down, as opposed to
+# being unreachable. Each backend words it differently, so this is a list of
+# the ones seen in practice. "couldn't fetch token" isn't here: rclone says
+# that for any failed token refresh, network errors included.
+_AUTH_FAILED = re.compile(
+    "|".join(
+        [
+            r"unauthori[sz]ed",  # HTTP 401: WebDAV, Box and others
+            r"invalid_grant|invalid_client|unauthorized_client",  # OAuth refresh
+            r"invalid[_ ']+access[_ ']+token",  # Dropbox, pCloud
+            r"expired_access_token",  # Dropbox
+            r"InvalidAuthenticationToken",  # OneDrive
+            r"InvalidAccessKeyId|SignatureDoesNotMatch",  # S3
+            r"invalid api key",  # Filen
+            r"unable to authenticate",  # SFTP
+            r"log ?in failed|authentication failed|invalid credentials",
+        ]
+    ),
+    re.IGNORECASE,
+)
+
 
 class RcloneError(Exception):
     """An rclone command failed."""
@@ -46,12 +67,18 @@ class RcloneError(Exception):
         self.command = command
         self.returncode = returncode
         self.reason = last_log_line(stderr) or f"exit code {returncode}"
+        self._stderr = stderr
         super().__init__(f"rclone {command}: {self.reason}")
 
     @property
     def not_found(self) -> bool:
         """Return True if rclone reported a missing file or directory."""
         return self.returncode in (EXIT_DIRECTORY_NOT_FOUND, EXIT_FILE_NOT_FOUND)
+
+    @property
+    def auth_failed(self) -> bool:
+        """Return True if the remote rejected the credentials."""
+        return _AUTH_FAILED.search(self._stderr) is not None
 
 
 def last_log_line(stderr: str) -> str:

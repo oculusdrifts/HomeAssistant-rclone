@@ -7,7 +7,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
 from .binary import RcloneBinaryError, async_get_rclone_binary
 from .const import (
@@ -93,6 +93,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
     try:
         await rclone.mkdir()
     except RcloneError as err:
+        if err.auth_failed:
+            raise ConfigEntryAuthFailed(err.reason) from err
         raise ConfigEntryNotReady(str(err)) from err
 
     entry.runtime_data = rclone
