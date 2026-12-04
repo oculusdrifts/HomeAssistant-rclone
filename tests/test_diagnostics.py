@@ -1,0 +1,90 @@
+"""Tests for diagnostics."""
+
+import json
+from pathlib import Path
+
+from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
+import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.components.diagnostics import (
+    get_diagnostics_for_config_entry,
+)
+from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
+
+from custom_components.rclone_backup.const import (
+    CONF_PATH,
+    CONF_RCLONE_CONFIG,
+    CONF_RCLONE_PATH,
+    CONF_REMOTE,
+    DOMAIN,
+)
+from custom_components.rclone_backup.diagnostics import describe_config
+from custom_components.rclone_backup.rclone import RcloneError
+
+SECRET = "hunter2-not-for-diagnostics"
+
+
+async def test_describe_config_hides_values() -> None:
+    text = (
+        "[box]\ntype = s3\nprovider = Cloudflare\n"
+        f"access_key_id = {SECRET}\nsecret_access_key = {SECRET}\n"
+        f"[safe]\ntype = crypt\nremote = box:bucket\npassword = {SECRET}\n"
+    )
+
+    described = describe_config(text)
+
+    assert described == {
+        "box": {
+            "type": "s3",
+            "provider": "Cloudflare",
+            "other_settings": ["access_key_id", "secret_access_key"],
+        },
+        "safe": {"type": "crypt", "other_settings": ["password", "remote"]},
+    }
+    assert SECRET not in json.dumps(described)
+
+
+async def test_diagnostics(
+    hass: HomeAssistant,
+    hass_client: ClientSessionGenerator,
+    rclone_binary: str,
+    remote_dir: Path,
+) -> None:
+    assert await async_setup_component(hass, "diagnostics", {})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="local",
+        data={
+            CONF_RCLONE_CONFIG: f"[local]\ntype = local\nnote = {SECRET}\n",
+            CONF_REMOTE: "local",
+            CONF_PATH: str(remote_dir),
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    (remote_dir / "a_2026-12-04_05.29_11111111.tar").write_bytes(b"12345")
+    # Make rclone fail once, so there's an error to report.
+    entry.runtime_data._remote = "missing"
+    with pytest.raises(RcloneError):
+        await entry.runtime_data.list_files()
+    entry.runtime_data._remote = "local"
+
+    result = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+
+    assert SECRET not in json.dumps(result)
+    assert result["remotes"] == {"local": {"type": "local", "other_settings": ["note"]}}
+    assert result["state"] == "loaded"
+    assert result["own_rclone_binary"] is True
+    assert result["rclone_version"].startswith("rclone v")
+    assert result["folder"] == {
+        "files": 1,
+        "archives": 1,
+        "metadata_files": 0,
+        "partial_files": 0,
+        "total_bytes": 5,
+    }
+    assert result["last_error"]["command"] == "lsjson"
+    assert "missing" in result["last_error"]["message"]

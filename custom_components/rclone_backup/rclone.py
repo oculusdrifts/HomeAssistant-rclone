@@ -14,6 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,6 +89,9 @@ class Rclone:
         self._stall_timeout = stall_timeout
         self._extra_args = list(extra_args)
         self._config_text: str | None = None
+        # When and how rclone last failed, for diagnostics. Missing files
+        # aren't counted; callers expect those.
+        self.last_error: tuple[float, RcloneError] | None = None
 
     @property
     def config_text(self) -> str | None:
@@ -112,6 +116,11 @@ class Rclone:
     def remove_config(self) -> None:
         """Delete the config file, which holds the remote's credentials. This blocks."""
         self._config_file.unlink(missing_ok=True)
+
+    async def version(self) -> str:
+        """Return the first line of `rclone version`."""
+        output = await self._run("version")
+        return output.decode(errors="replace").partition("\n")[0].strip()
 
     async def mkdir(self) -> None:
         """Create the backup folder if it doesn't exist."""
@@ -217,9 +226,11 @@ class Rclone:
         message = (await stderr).decode(errors="replace")
         await self._check_config()
         if returncode:
-            raise RcloneError("rcat", returncode, message)
+            raise self._failed(RcloneError("rcat", returncode, message))
         if sent != size:
-            raise RcloneError("rcat", returncode, f"sent {sent} bytes, expected {size}")
+            raise self._failed(
+                RcloneError("rcat", returncode, f"sent {sent} bytes, expected {size}")
+            )
 
     async def download(self, name: str) -> AsyncIterator[bytes]:
         """Stream a file from the backup folder.
@@ -255,7 +266,7 @@ class Rclone:
         message = (await stderr).decode(errors="replace")
         await self._check_config()
         if returncode:
-            raise RcloneError("cat", returncode, message)
+            raise self._failed(RcloneError("cat", returncode, message))
 
     def _command(self, *args: str) -> list[str]:
         command = [
@@ -282,11 +293,18 @@ class Rclone:
         except TimeoutError:
             if not deadline.expired():
                 raise
-            raise RcloneError(
-                command,
-                None,
-                f"stopped after {self._stall_timeout:g} seconds without progress",
+            raise self._failed(
+                RcloneError(
+                    command,
+                    None,
+                    f"stopped after {self._stall_timeout:g} seconds without progress",
+                )
             ) from None
+
+    def _failed(self, err: RcloneError) -> RcloneError:
+        if not err.not_found:
+            self.last_error = (time.time(), err)
+        return err
 
     async def _run(self, *args: str, stdin: bytes | None = None) -> bytes:
         proc = await asyncio.create_subprocess_exec(
@@ -304,7 +322,9 @@ class Rclone:
 
         await self._check_config()
         if proc.returncode:
-            raise RcloneError(args[0], proc.returncode, stderr.decode(errors="replace"))
+            raise self._failed(
+                RcloneError(args[0], proc.returncode, stderr.decode(errors="replace"))
+            )
         return stdout
 
     async def _check_config(self) -> None:

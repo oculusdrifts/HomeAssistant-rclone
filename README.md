@@ -127,6 +127,15 @@ remote works too if you also want file names hidden.
 Install this integration and add the same remote first, then restore from it under
 **Settings → System → Backups**. You'll need your backup encryption key.
 
+## Reporting a problem
+
+Open an [issue](https://github.com/oculusdrifts/HomeAssistant-rclone/issues) and
+attach the location's diagnostics: **Settings → Devices & services → rclone
+Backup → ⋮ → Download diagnostics**. They include the rclone version, the folder,
+what's in it, the last error rclone reported, and for each remote in the config
+its type and the names of its settings. Setting values aren't included, so no
+passwords, keys or tokens.
+
 ## Development
 
 Tests use [pytest-homeassistant-custom-component](https://github.com/MatthewFlamm/pytest-homeassistant-custom-component)
