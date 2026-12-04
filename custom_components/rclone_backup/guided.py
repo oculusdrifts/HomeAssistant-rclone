@@ -144,6 +144,11 @@ async def s3_config(binary: str, form: Mapping[str, str]) -> tuple[str, str]:
         "endpoint": form.get("endpoint", "").strip(),
         "region": form.get("region", "").strip(),
     }
+    if provider == "Cloudflare":
+        # An R2 token limited to some buckets can't create or check buckets,
+        # so rclone mustn't try. The bucket has to exist already.
+        settings["region"] = settings["region"] or "auto"
+        settings["no_check_bucket"] = "true"
     name = remote_name("s3", provider.lower())
     return name, to_config(name, settings)
 

@@ -389,6 +389,14 @@ async def test_config_file_permissions(tmp_path: Path) -> None:
     assert not (tmp_path / "sub" / "rclone.conf").exists()
 
 
+async def test_bucket_exists(rclone_binary: str, tmp_path: Path) -> None:
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+    (tmp_path / "there").mkdir()
+
+    assert await rclone.bucket_exists(str(tmp_path / "there"))
+    assert not await rclone.bucket_exists(str(tmp_path / "missing"))
+
+
 def fake_rclone(tmp_path: Path, body: str, **kwargs) -> tuple[Rclone, Path]:
     """Return a wrapper whose rclone is a shell script, and its log file."""
     log = tmp_path / "calls.log"
@@ -662,3 +670,13 @@ async def test_sftp_host_key_pinned(
     assert len(list(tmp_path.glob("pinned.*.known_hosts"))) == 2
     rclone.remove_config()
     assert list(tmp_path.glob("pinned*")) == []
+
+
+async def test_bucket_check_failure_is_raised(tmp_path: Path) -> None:
+    rclone, _ = fake_rclone(
+        tmp_path, "echo 'api error AccessDenied: Access Denied' >&2; exit 1"
+    )
+
+    with pytest.raises(RcloneError) as excinfo:
+        await rclone.bucket_exists("bucket")
+    assert excinfo.value.returncode == 1

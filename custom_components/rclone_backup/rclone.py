@@ -336,6 +336,18 @@ class Rclone:
         """Create the backup folder if it doesn't exist."""
         await self._run("mkdir", self.remote_path())
 
+    async def bucket_exists(self, bucket: str) -> bool:
+        """Return False if listing the top of the bucket says it doesn't exist."""
+        try:
+            await self._run(
+                "lsf", "--max-depth", "1", "--dirs-only", f"{self._remote}:{bucket}"
+            )
+        except RcloneError as err:
+            if err.returncode == EXIT_DIRECTORY_NOT_FOUND:
+                return False
+            raise
+        return True
+
     async def list_files(self) -> list[dict[str, Any]]:
         """List the files in the backup folder as rclone lsjson reports them."""
         try:

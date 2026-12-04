@@ -10,7 +10,7 @@ from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.rclone_backup.config_flow import read_location
+from custom_components.rclone_backup.config_flow import read_location, unchecked_bucket
 from custom_components.rclone_backup.const import (
     CONF_EXTRA_FLAGS,
     CONF_PATH,
@@ -45,6 +45,24 @@ async def submit(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str, A
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "paste"
     return await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+
+
+@pytest.mark.parametrize(
+    ("config", "path", "expected"),
+    [
+        ("[r2]\ntype = s3\nno_check_bucket = true\n", "ha/Backups", "ha"),
+        ("[r2]\ntype = s3\nno_check_bucket = True\n", "/ha/", "ha"),
+        ("[r2]\ntype = s3\nno_check_bucket = 1\n", "ha", "ha"),
+        ("[r2]\ntype = s3\nno_check_bucket = true\n", "", None),
+        ("[r2]\ntype = s3\nno_check_bucket = false\n", "ha/Backups", None),
+        ("[r2]\ntype = s3\n", "ha/Backups", None),
+        ("[r2]\ntype = local\nno_check_bucket = true\n", "ha/Backups", None),
+        ("[other]\ntype = s3\nno_check_bucket = true\n", "ha/Backups", None),
+        ("not config", "ha/Backups", None),
+    ],
+)
+def test_unchecked_bucket(config: str, path: str, expected: str | None) -> None:
+    assert unchecked_bucket(config, "r2", path) == expected
 
 
 async def test_create_entry(

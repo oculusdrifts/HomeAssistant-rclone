@@ -71,6 +71,27 @@ def parse_remotes(text: str) -> list[str]:
     return parser.sections()
 
 
+def unchecked_bucket(text: str, remote: str, path: str) -> str | None:
+    """Return the bucket in path if rclone is told not to check that it exists.
+
+    That's an S3 remote with no_check_bucket set. Creating the folder does
+    nothing there, and listing a missing bucket looks like an empty folder.
+    """
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return None
+    if not parser.has_section(remote):
+        return None
+    section = parser[remote]
+    if section.get("type") != "s3":
+        return None
+    if section.get("no_check_bucket", "").strip().lower() not in ("1", "t", "true"):
+        return None
+    return path.strip("/").split("/", 1)[0] or None
+
+
 async def async_check_remote(
     hass: HomeAssistant,
     text: str,
@@ -103,6 +124,9 @@ async def async_check_remote(
         await hass.async_add_executor_job(rclone.write_config, text)
         await rclone.mkdir()
         await rclone.list_files()
+        bucket = unchecked_bucket(text, remote, path)
+        if bucket and not await rclone.bucket_exists(bucket):
+            return "bucket_not_found", bucket
     except RcloneError as err:
         return connect_error(err)
     finally:

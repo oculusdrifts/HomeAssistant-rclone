@@ -7,6 +7,7 @@
     },
     "error": {
       "already_configured": "Another location already uses this remote and folder.",
+      "bucket_not_found": "The bucket {error} doesn't exist. Create it with the provider first: the folder starts with the bucket's name.",
       "cannot_connect": "rclone couldn't use the remote: {error}",
       "credentials_required": "Give a password or a private key.",
       "host_key_rejected": "The server's host key isn't the one given: {error}",
@@ -121,7 +122,7 @@
         "data_description": {
           "access_key_id": "From the provider's API key or access key page.",
           "endpoint": "The service's S3 endpoint URL. Leave empty for AWS.",
-          "path": "The bucket, then the folder inside it, such as my-bucket/HomeAssistant/Backups. The bucket is created if the key is allowed to.",
+          "path": "The bucket, then the folder inside it, such as my-bucket/HomeAssistant/Backups. The bucket is created if the key is allowed to, except on Cloudflare R2, where it has to exist already.",
           "provider": "Pick Other for a service that isn't listed, or type the name rclone uses for it.",
           "region": "For AWS, the region the bucket is in, such as eu-west-2. Empty means us-east-1. Other providers usually need none.",
           "secret_access_key": "The secret that goes with the access key ID."
@@ -270,6 +271,7 @@
   },
   "options": {
     "error": {
+      "bucket_not_found": "The bucket {error} doesn't exist. Create it with the provider first: the folder starts with the bucket's name.",
       "cannot_connect": "rclone couldn't use the remote with these flags: {error}",
       "flag_needs_value": "{flag} needs a value.",
       "flag_not_allowed": "{flag} can't be set here. The README lists the flags that can.",

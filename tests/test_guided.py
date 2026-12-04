@@ -28,7 +28,7 @@ from custom_components.rclone_backup.guided import (
     remote_name,
     to_config,
 )
-from custom_components.rclone_backup.rclone import RcloneError
+from custom_components.rclone_backup.rclone import Rclone, RcloneError
 
 from .conftest import WebDav, other_host_key, server_host_key
 
@@ -206,6 +206,44 @@ async def test_s3(
     assert result["data"][CONF_REMOTE] == "s3-rclone"
     assert result["data"][CONF_PATH] == "bucket/Backups"
     assert (root / "bucket").is_dir()
+
+
+async def test_s3_cloudflare(
+    hass: HomeAssistant,
+    s3_server: tuple[str, Path],
+    rclone_binary: str,
+    tmp_path: Path,
+) -> None:
+    endpoint, root = s3_server
+    form = {
+        "provider": "Cloudflare",
+        "access_key_id": "GOODKEY",
+        "secret_access_key": "GOODSECRET",
+        "endpoint": endpoint,
+        CONF_PATH: "bucket/Backups",
+    }
+
+    # R2 tokens often can't create buckets, so setup doesn't try, and a
+    # missing bucket is reported rather than looking like an empty folder.
+    result = await run_step(hass, "s3", form, rclone_binary)
+    assert result["errors"] == {"base": "bucket_not_found"}
+    assert result["description_placeholders"]["error"] == "bucket"
+    assert not (root / "bucket").exists()
+
+    # Made through the server, which doesn't see folders added behind it.
+    maker = Rclone(rclone_binary, tmp_path / "maker.conf", "maker", "bucket")
+    maker.write_config(
+        f"[maker]\ntype = s3\nprovider = Rclone\nendpoint = {endpoint}\n"
+        "access_key_id = GOODKEY\nsecret_access_key = GOODSECRET\n"
+    )
+    await maker.mkdir()
+    result = await again(hass, result, form, rclone_binary)
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    config = result["data"][CONF_RCLONE_CONFIG]
+    assert "no_check_bucket = true" in config
+    assert "region = auto" in config
 
 
 async def test_webdav_url_checked(

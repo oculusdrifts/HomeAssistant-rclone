@@ -102,6 +102,12 @@ Some things to know about the forms:
   `my-bucket/HomeAssistant/Backups`. The bucket is created if it doesn't exist and
   the key is allowed to. Keys are stored as they are, since rclone doesn't obscure
   them in its own config either.
+- **Cloudflare R2**: create the bucket in the Cloudflare dashboard first, then
+  give the form an API token with **Object Read & Write**. The token can be
+  limited to that bucket. The form tells rclone not to check or create buckets
+  (`no_check_bucket = true`), which such a token isn't allowed to do. Setup
+  checks that the bucket exists. That also applies to pasted S3 config that sets
+  `no_check_bucket`.
 - **Filen** needs your account's API key as well as the password: run
   `export-api-key` in the Filen CLI. In rclone 1.76.0, a Filen upload that retries
   part of a file can store a corrupt copy and still report success
