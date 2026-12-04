@@ -37,19 +37,48 @@ Home Assistant config directory and restart Home Assistant.
 
 ## Adding a remote
 
-1. On any computer with rclone installed, run `rclone config` and create the remote.
-   Providers that sign in through a web page (pCloud, Google Drive, OneDrive, Dropbox
-   and so on) need a computer with a browser for this step.
-2. Print the remote's settings with `rclone config show <name>`.
-3. In Home Assistant, go to **Settings → Devices & services → Add integration →
-   rclone Backup**. Paste the output and pick a folder on the remote.
-4. Under **Settings → System → Backups → Backup settings**, tick the new location
-   and set how many copies to keep there.
+Go to **Settings → Devices & services → Add integration → rclone Backup** and pick
+how to set up the remote:
+
+- **SFTP server**, **WebDAV** (Nextcloud, ownCloud, Fastmail and others),
+  **S3-compatible storage** (AWS, Cloudflare R2, Wasabi, IDrive e2, MinIO and
+  others) and **Filen** are set up from a form in Home Assistant. Nothing needs
+  installing anywhere else.
+- **Dropbox, Box or pCloud** sign in through a web page, which Home Assistant
+  can't show. On any computer with rclone and a browser, run
+  `rclone authorize dropbox` (or `box`, or `pcloud`), sign in, and paste what it
+  prints.
+- **Paste config** works for every provider rclone supports. On any computer with
+  rclone installed, run `rclone config` and create the remote, then print it with
+  `rclone config show <name>` and paste the output. Use this for OneDrive and Google
+  Drive: `rclone config` asks which drive to use, and Google Drive wants your own
+  client ID now that rclone's shared one is being retired.
+
+Each way checks the remote before saving, by creating the folder you chose and
+listing it. Then, under **Settings → System → Backups → Backup settings**, tick the
+new location and set how many copies to keep there.
 
 If the remote is built on another one (`crypt`, `alias`, `union`, `combine`), paste
 the sections for every remote it uses and enter the name of the one to back up to.
 
 Add the integration again for each remote or folder you want as a separate location.
+
+Some things to know about the forms:
+
+- **SFTP** takes a password, a private key, or both. rclone doesn't check the
+  server's host key unless the config has a `known_hosts_file`, so on a network you
+  don't trust, set the remote up with `rclone config` and paste it instead.
+- **S3**: the folder is the bucket followed by a path inside it, such as
+  `my-bucket/HomeAssistant/Backups`. The bucket is created if it doesn't exist and
+  the key is allowed to. Keys are stored as they are, since rclone doesn't obscure
+  them in its own config either.
+- **Filen** needs your account's API key as well as the password: run
+  `export-api-key` in the Filen CLI. In rclone 1.76.0, a Filen upload that retries
+  part of a file can store a corrupt copy and still report success
+  ([rclone#10440](https://github.com/rclone/rclone/issues/10440)), so don't make
+  Filen your only offsite copy until the integration pins a fixed rclone.
+- Passwords are stored obscured, the same way `rclone config` stores them.
+  Obscuring isn't encryption: anyone with the config can reverse it.
 
 ### Changing a location
 

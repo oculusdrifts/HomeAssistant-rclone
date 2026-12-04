@@ -81,6 +81,20 @@ class RcloneError(Exception):
         return _AUTH_FAILED.search(self._stderr) is not None
 
 
+async def obscure(binary: str, secret: str) -> str:
+    """Return a secret in the obscured form rclone config expects.
+
+    The secret goes through stdin, so it never shows up in the process list.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        binary, "obscure", "-", stdin=PIPE, stdout=PIPE, stderr=PIPE
+    )
+    stdout, stderr = await proc.communicate(secret.encode())
+    if proc.returncode:
+        raise RcloneError("obscure", proc.returncode, stderr.decode(errors="replace"))
+    return stdout.decode().strip()
+
+
 def last_log_line(stderr: str) -> str:
     """Return the last line rclone logged, without its timestamp and level."""
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]

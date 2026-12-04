@@ -36,8 +36,12 @@ async def submit(hass: HomeAssistant, user_input: dict[str, Any]) -> dict[str, A
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
+    assert result["type"] is FlowResultType.MENU
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": "paste"}
+    )
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "user"
+    assert result["step_id"] == "paste"
     return await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
 
 

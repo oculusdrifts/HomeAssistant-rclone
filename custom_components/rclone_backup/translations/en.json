@@ -8,13 +8,66 @@
     "error": {
       "already_configured": "Another location already uses this remote and folder.",
       "cannot_connect": "rclone couldn't use the remote: {error}",
+      "credentials_required": "Give a password or a private key.",
       "invalid_config": "This doesn't look like rclone config. Each remote starts with a line like [name].",
+      "invalid_token": "That isn't the token rclone authorize prints. Paste the block of JSON it shows, which includes an access_token.",
+      "invalid_url": "Enter the full URL, starting with https:// or http://.",
+      "invalid_value": "One of the values has a line break in it.",
       "no_remotes": "No remotes found in the config.",
       "rclone_unavailable": "rclone isn't available: {error}",
       "remote_not_found": "That remote isn't in the config.",
       "remote_required": "The config has more than one remote. Enter the one to use."
     },
     "step": {
+      "filen": {
+        "data": {
+          "api_key": "API key",
+          "email": "Email",
+          "password": "Password",
+          "path": "Folder"
+        },
+        "data_description": {
+          "path": "Folder on the remote for backups. It's created if it doesn't exist."
+        },
+        "description": "rclone {version} needs your account's API key as well as the password. Get it by running `export-api-key` in the Filen CLI.\n\nKnown problem: in rclone {version}, if a Filen upload has to retry part of a file, it can store a corrupt copy and still report success. Don't rely on Filen as your only offsite copy until the integration moves to a fixed rclone.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "Filen"
+      },
+      "paste": {
+        "data": {
+          "path": "Folder",
+          "rclone_config": "rclone config",
+          "remote": "Remote"
+        },
+        "data_description": {
+          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
+          "rclone_config": "The remote's section from rclone.conf, starting with its [name] line. Include any remotes it builds on, such as the one under a crypt remote.",
+          "remote": "Name of the remote to use. Can be left empty if the config has only one."
+        },
+        "description": "Set up the remote with `rclone config` on any computer, then print it with `rclone config show` followed by the remote's name and paste the output below.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "Paste rclone config"
+      },
       "reauth_confirm": {
         "data": {
           "rclone_config": "rclone config"
@@ -50,18 +103,21 @@
         },
         "title": "Change this location"
       },
-      "user": {
+      "s3": {
         "data": {
-          "path": "Folder",
-          "rclone_config": "rclone config",
-          "remote": "Remote"
+          "access_key_id": "Access key ID",
+          "endpoint": "Endpoint",
+          "path": "Bucket and folder",
+          "provider": "Provider",
+          "region": "Region",
+          "secret_access_key": "Secret access key"
         },
         "data_description": {
-          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
-          "rclone_config": "The remote's section from rclone.conf, starting with its [name] line. Include any remotes it builds on, such as the one under a crypt remote.",
-          "remote": "Name of the remote to use. Can be left empty if the config has only one."
+          "endpoint": "The service's S3 endpoint URL. Leave empty for AWS.",
+          "path": "The bucket, then the folder inside it, such as my-bucket/HomeAssistant/Backups. The bucket is created if the key is allowed to.",
+          "provider": "Pick Other for a service that isn't listed, or type the name rclone uses for it.",
+          "region": "Leave empty unless the provider asks for one."
         },
-        "description": "Set up the remote with `rclone config` on any computer, then print it with `rclone config show` followed by the remote's name and paste the output below.",
         "sections": {
           "advanced": {
             "data": {
@@ -73,7 +129,98 @@
             "name": "Advanced"
           }
         },
+        "title": "S3-compatible storage"
+      },
+      "sftp": {
+        "data": {
+          "host": "Host",
+          "key_passphrase": "Key passphrase",
+          "password": "Password",
+          "path": "Folder",
+          "port": "Port",
+          "private_key": "Private key",
+          "username": "Username"
+        },
+        "data_description": {
+          "key_passphrase": "Only if the key is encrypted.",
+          "path": "Relative to the user's home folder unless it starts with /. It's created if it doesn't exist.",
+          "private_key": "The whole key in PEM format, from -----BEGIN to -----END."
+        },
+        "description": "Give a password, a private key, or both.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "SFTP server"
+      },
+      "token": {
+        "data": {
+          "path": "Folder",
+          "provider": "Provider",
+          "token": "Token"
+        },
+        "data_description": {
+          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
+          "provider": "For pCloud, pick the region your account was created in."
+        },
+        "description": "On any computer with rclone and a web browser, run `rclone authorize dropbox` (or `box`, or `pcloud`), sign in, and paste what it prints below. The part between the arrows is enough.\n\nFor OneDrive and Google Drive, use Paste config instead: they need choices that `rclone config` makes.",
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "Sign in with rclone authorize"
+      },
+      "user": {
+        "description": "Pick how to set up the remote. Pasting works for every provider rclone supports; the others need no rclone on another computer, or only `rclone authorize`.",
+        "menu_options": {
+          "filen": "Filen",
+          "paste": "Paste config from rclone config show",
+          "s3": "S3-compatible storage (AWS, Cloudflare R2, Wasabi and others)",
+          "sftp": "SFTP server",
+          "token": "Dropbox, Box or pCloud, with rclone authorize",
+          "webdav": "WebDAV (Nextcloud, ownCloud and others)"
+        },
         "title": "Add an rclone remote"
+      },
+      "webdav": {
+        "data": {
+          "password": "Password",
+          "path": "Folder",
+          "url": "URL",
+          "username": "Username",
+          "vendor": "Server"
+        },
+        "data_description": {
+          "password": "Use an app password where the server offers them.",
+          "path": "Folder on the remote for backups. It's created if it doesn't exist.",
+          "url": "For Nextcloud, something like https://cloud.example.com/remote.php/dav/files/USERNAME."
+        },
+        "sections": {
+          "advanced": {
+            "data": {
+              "rclone_path": "rclone binary"
+            },
+            "data_description": {
+              "rclone_path": "Path to an rclone executable. Leave empty to download rclone {version} automatically."
+            },
+            "name": "Advanced"
+          }
+        },
+        "title": "WebDAV server"
       }
     }
   },
@@ -96,6 +243,24 @@
           "stall_timeout": "If rclone takes in or sends out no data for this long, it's stopped and the backup fails."
         },
         "title": "rclone options"
+      }
+    }
+  },
+  "selector": {
+    "token_provider": {
+      "options": {
+        "box": "Box",
+        "dropbox": "Dropbox",
+        "pcloud": "pCloud (US)",
+        "pcloud_eu": "pCloud (Europe)"
+      }
+    },
+    "webdav_vendor": {
+      "options": {
+        "fastmail": "Fastmail",
+        "nextcloud": "Nextcloud",
+        "other": "Other",
+        "owncloud": "ownCloud"
       }
     }
   }

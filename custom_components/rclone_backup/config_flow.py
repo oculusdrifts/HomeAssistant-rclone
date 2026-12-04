@@ -22,8 +22,12 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
+    TextSelectorType,
 )
 
 from . import create_rclone, entry_flags
@@ -41,6 +45,18 @@ from .const import (
     SECTION_ADVANCED,
 )
 from .flags import FlagError, parse_flags
+from .guided import (
+    BUILDERS,
+    FILEN,
+    S3,
+    S3_PROVIDERS,
+    SFTP,
+    TOKEN,
+    TOKEN_BACKENDS,
+    WEBDAV,
+    WEBDAV_VENDORS,
+    GuidedError,
+)
 from .rclone import RcloneError
 
 
@@ -128,6 +144,85 @@ REAUTH_SCHEMA = vol.Schema(
     {vol.Required(CONF_RCLONE_CONFIG): TextSelector(TextSelectorConfig(multiline=True))}
 )
 
+PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+MULTILINE = TextSelector(TextSelectorConfig(multiline=True))
+ADVANCED = section(
+    vol.Schema({vol.Optional(CONF_RCLONE_PATH, default=""): str}),
+    {"collapsed": True},
+)
+FOLDER_AND_ADVANCED = {
+    vol.Required(CONF_PATH, default=DEFAULT_PATH): str,
+    vol.Required(SECTION_ADVANCED): ADVANCED,
+}
+
+GUIDED_SCHEMAS = {
+    SFTP: vol.Schema(
+        {
+            vol.Required("host"): str,
+            vol.Required("port", default=22): NumberSelector(
+                NumberSelectorConfig(min=1, max=65535, mode=NumberSelectorMode.BOX)
+            ),
+            vol.Required("username"): str,
+            vol.Optional("password"): PASSWORD,
+            vol.Optional("private_key"): MULTILINE,
+            vol.Optional("key_passphrase"): PASSWORD,
+            **FOLDER_AND_ADVANCED,
+        }
+    ),
+    WEBDAV: vol.Schema(
+        {
+            vol.Required("url"): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.URL)
+            ),
+            vol.Required("vendor", default="other"): SelectSelector(
+                SelectSelectorConfig(
+                    options=WEBDAV_VENDORS, translation_key="webdav_vendor"
+                )
+            ),
+            vol.Optional("username"): str,
+            vol.Optional("password"): PASSWORD,
+            **FOLDER_AND_ADVANCED,
+        }
+    ),
+    S3: vol.Schema(
+        {
+            vol.Required("provider", default="Other"): SelectSelector(
+                SelectSelectorConfig(
+                    options=S3_PROVIDERS,
+                    custom_value=True,
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Required("access_key_id"): str,
+            vol.Required("secret_access_key"): PASSWORD,
+            vol.Optional("endpoint"): str,
+            vol.Optional("region"): str,
+            # The bucket is the first part of the folder.
+            vol.Required(CONF_PATH): str,
+            vol.Required(SECTION_ADVANCED): ADVANCED,
+        }
+    ),
+    FILEN: vol.Schema(
+        {
+            vol.Required("email"): str,
+            vol.Required("password"): PASSWORD,
+            vol.Required("api_key"): PASSWORD,
+            **FOLDER_AND_ADVANCED,
+        }
+    ),
+    TOKEN: vol.Schema(
+        {
+            vol.Required("provider", default="dropbox"): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(TOKEN_BACKENDS), translation_key="token_provider"
+                )
+            ),
+            vol.Required("token"): MULTILINE,
+            **FOLDER_AND_ADVANCED,
+        }
+    ),
+}
+
 
 def read_location(user_input: dict[str, Any]) -> tuple[str, str, str, str]:
     """Return the config text, remote, folder and rclone path from a form."""
@@ -157,6 +252,14 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        """Ask how to set up the remote."""
+        return self.async_show_menu(
+            step_id="user", menu_options=["paste", SFTP, WEBDAV, S3, FILEN, TOKEN]
+        )
+
+    async def async_step_paste(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         """Ask for the remote's config and the folder to use."""
         errors: dict[str, str] = {}
         placeholders = {"version": RCLONE_VERSION, "error": ""}
@@ -165,23 +268,98 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
             text, remote, path, rclone_path = read_location(user_input)
             remote, errors = choose_remote(text, remote)
             if not errors:
-                self._async_abort_entries_match({CONF_REMOTE: remote, CONF_PATH: path})
-                result = await async_check_remote(
-                    self.hass, text, remote, path, rclone_path
-                )
-                if isinstance(result, tuple):
-                    errors["base"], placeholders["error"] = result
-                else:
-                    return self.async_create_entry(
-                        title=f"{remote}:{path}",
-                        data=location_data(result, remote, path, rclone_path),
-                    )
+                result = await self._async_add_location(text, remote, path, rclone_path)
+                if not isinstance(result, tuple):
+                    return result
+                errors["base"], placeholders["error"] = result
 
         return self.async_show_form(
-            step_id="user",
+            step_id="paste",
             data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, user_input),
             errors=errors,
             description_placeholders=placeholders,
+        )
+
+    async def async_step_sftp(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up an SFTP server."""
+        return await self._async_step_guided(SFTP, user_input)
+
+    async def async_step_webdav(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up a WebDAV server."""
+        return await self._async_step_guided(WEBDAV, user_input)
+
+    async def async_step_s3(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up an S3-compatible service."""
+        return await self._async_step_guided(S3, user_input)
+
+    async def async_step_filen(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up a Filen account."""
+        return await self._async_step_guided(FILEN, user_input)
+
+    async def async_step_token(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Set up a remote from a token printed by rclone authorize."""
+        return await self._async_step_guided(TOKEN, user_input)
+
+    async def _async_step_guided(
+        self, kind: str, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        """Build the remote's config from a form, then check and add it."""
+        errors: dict[str, str] = {}
+        placeholders = {"version": RCLONE_VERSION, "error": ""}
+
+        if user_input is not None:
+            _, _, path, rclone_path = read_location(user_input)
+            try:
+                binary = await async_get_rclone_binary(self.hass, rclone_path or None)
+                remote, text = await BUILDERS[kind](binary, user_input)
+            except RcloneBinaryError as err:
+                errors["base"], placeholders["error"] = "rclone_unavailable", str(err)
+            except RcloneError as err:
+                errors["base"], placeholders["error"] = "cannot_connect", err.reason
+            except GuidedError as err:
+                errors[err.field] = err.key
+            else:
+                result = await self._async_add_location(text, remote, path, rclone_path)
+                if not isinstance(result, tuple):
+                    return result
+                errors["base"], placeholders["error"] = result
+
+        # Secrets typed into the form aren't sent back to it.
+        suggested = {
+            key: value
+            for key, value in (user_input or {}).items()
+            if key not in ("password", "secret_access_key", "api_key", "key_passphrase")
+        }
+        return self.async_show_form(
+            step_id=kind,
+            data_schema=self.add_suggested_values_to_schema(
+                GUIDED_SCHEMAS[kind], suggested
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def _async_add_location(
+        self, text: str, remote: str, path: str, rclone_path: str
+    ) -> ConfigFlowResult | tuple[str, str]:
+        """Check the remote and create the entry, or return an error."""
+        self._async_abort_entries_match({CONF_REMOTE: remote, CONF_PATH: path})
+        result = await async_check_remote(self.hass, text, remote, path, rclone_path)
+        if isinstance(result, tuple):
+            return result
+        return self.async_create_entry(
+            title=f"{remote}:{path}",
+            data=location_data(result, remote, path, rclone_path),
         )
 
     @override

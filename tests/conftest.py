@@ -104,41 +104,84 @@ async def _obscure(rclone_binary: str, password: str) -> str:
     return stdout.decode().strip()
 
 
-@pytest.fixture
-async def webdav(rclone_binary: str, tmp_path: Path) -> AsyncIterator[WebDav]:
-    """Serve a folder over WebDAV with a password, for credential tests."""
-    root = tmp_path / "webdav"
-    root.mkdir()
+async def _serve(
+    rclone_binary: str, kind: str, root: Path, *args: str
+) -> tuple[asyncio.subprocess.Process, str]:
+    """Start `rclone serve <kind>` on a free port and return it and its address."""
     # Port 0 lets the system pick one; rclone logs the address it got.
     proc = await asyncio.create_subprocess_exec(
         rclone_binary,
         "serve",
-        "webdav",
+        kind,
         str(root),
         "--addr",
         "127.0.0.1:0",
-        "--user",
-        "u",
-        "--pass",
-        "right",
+        "--cache-dir",
+        str(root.parent / f"{kind}-cache"),
+        *args,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
     assert proc.stderr is not None
-    url = None
     async with asyncio.timeout(10):
-        while url is None:
+        while True:
             line = (await proc.stderr.readline()).decode()
-            assert line, "rclone serve webdav exited"
-            if match := re.search(r"started on \[(http://[^\]]+?)/?\]", line):
-                url = match.group(1)
+            assert line, f"rclone serve {kind} exited"
+            if match := re.search(
+                r"(?:on|listening on) \[?(?:http://)?([\d.]+:\d+)", line
+            ):
+                return proc, match.group(1)
+
+
+@pytest.fixture
+async def webdav(rclone_binary: str, tmp_path: Path) -> AsyncIterator[WebDav]:
+    """Serve a folder over WebDAV with a password, for credential tests."""
+    root = tmp_path / "webdav"
+    root.mkdir()
+    proc, address = await _serve(
+        rclone_binary, "webdav", root, "--user", "u", "--pass", "right"
+    )
     obscured = {
         password: await _obscure(rclone_binary, password)
         for password in ("right", "wrong")
     }
     try:
-        yield WebDav(url, root, obscured)
+        yield WebDav(f"http://{address}", root, obscured)
+    finally:
+        proc.kill()
+        await proc.wait()
+
+
+@pytest.fixture
+async def sftp_server(
+    rclone_binary: str, tmp_path: Path
+) -> AsyncIterator[tuple[str, Path]]:
+    """Serve a folder over SFTP for user u, password "right"."""
+    root = tmp_path / "sftp"
+    root.mkdir()
+    proc, address = await _serve(
+        rclone_binary, "sftp", root, "--user", "u", "--pass", "right"
+    )
+    try:
+        yield address, root
+    finally:
+        proc.kill()
+        await proc.wait()
+
+
+@pytest.fixture
+async def s3_server(
+    rclone_binary: str, tmp_path: Path
+) -> AsyncIterator[tuple[str, Path]]:
+    """Serve a folder as S3 with access key GOODKEY and secret GOODSECRET."""
+    root = tmp_path / "s3"
+    root.mkdir()
+    proc, address = await _serve(
+        rclone_binary, "s3", root, "--auth-key", "GOODKEY,GOODSECRET"
+    )
+    try:
+        yield f"http://{address}", root
     finally:
         proc.kill()
         await proc.wait()
