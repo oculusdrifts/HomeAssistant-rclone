@@ -59,6 +59,9 @@ Add the integration again for each remote or folder you want as a separate locat
 - Uploads are streamed through `rclone rcat` with the exact size of the backup,
   so nothing is written to local disk first, even for providers that need the size
   before an upload starts.
+- If rclone takes in or sends out no data for 10 minutes, it's stopped and the
+  upload or download fails. A provider that hangs can't keep Home Assistant's
+  backup manager busy and block the backups after it.
 - The first time it's needed, the integration downloads rclone from rclone's GitHub
   releases, checks it against SHA-256 checksums pinned in the integration, and keeps
   it in `/config/.cache/rclone_backup`. Home Assistant leaves `.cache` out of its

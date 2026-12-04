@@ -1,8 +1,10 @@
 """Tests for the rclone command wrapper."""
 
+import asyncio
 from collections.abc import AsyncIterator
 import os
 from pathlib import Path
+import time
 
 import pytest
 
@@ -44,6 +46,10 @@ async def test_remote_path(root: str, name: str, expected: str, tmp_path: Path) 
             "last",
         ),
         ("plain message\n\n", "plain message"),
+        (
+            "Error: unknown flag: --x\nUsage:\n  rclone mkdir remote:path [flags]\n",
+            "unknown flag: --x",
+        ),
         ("", ""),
     ],
 )
@@ -171,6 +177,66 @@ async def test_config_change_reported(rclone_binary: str, tmp_path: Path) -> Non
 
     assert changes == [updated]
     assert rclone.config_text == updated
+
+
+@pytest.fixture
+def stuck_rclone(tmp_path: Path) -> Rclone:
+    """Return a wrapper whose rclone never reads, writes or exits."""
+    script = tmp_path / "stuck-rclone"
+    script.write_text("#!/bin/sh\nexec sleep 60\n")
+    script.chmod(0o755)
+    rclone = Rclone(
+        str(script), tmp_path / "rclone.conf", "local", "x", stall_timeout=0.5
+    )
+    rclone.write_config("[local]\ntype = local\n")
+    return rclone
+
+
+async def test_stalled_upload_is_stopped(stuck_rclone: Rclone) -> None:
+    # More than the pipe and transport buffers hold, so writing has to wait.
+    data = os.urandom(2_000_000)
+    started = time.monotonic()
+
+    with pytest.raises(RcloneError, match="without progress"):
+        await stuck_rclone.upload("backup.tar", chunked(data, 65_536), len(data))
+    assert time.monotonic() - started < 10
+
+
+async def test_stalled_download_is_stopped(stuck_rclone: Rclone) -> None:
+    with pytest.raises(RcloneError, match="without progress"):
+        async for _ in stuck_rclone.download("backup.tar"):
+            pass
+
+
+async def test_stalled_command_is_stopped(stuck_rclone: Rclone) -> None:
+    with pytest.raises(RcloneError, match="without progress") as excinfo:
+        await stuck_rclone.mkdir()
+    assert excinfo.value.command == "mkdir"
+
+
+async def test_slow_reader_is_not_a_stall(rclone_binary: str, tmp_path: Path) -> None:
+    rclone = make_rclone(
+        rclone_binary, tmp_path, str(tmp_path / "remote"), stall_timeout=0.5
+    )
+    await rclone.mkdir()
+    data = os.urandom(300_000)
+    (tmp_path / "remote" / "backup.tar").write_bytes(data)
+
+    received = b""
+    async for chunk in rclone.download("backup.tar"):
+        received += chunk
+        await asyncio.sleep(0.3)
+    assert received == data
+
+
+async def test_extra_args_are_passed(rclone_binary: str, tmp_path: Path) -> None:
+    rclone = make_rclone(
+        rclone_binary, tmp_path, str(tmp_path / "remote"), extra_args=["--no-such=1"]
+    )
+
+    with pytest.raises(RcloneError) as excinfo:
+        await rclone.mkdir()
+    assert excinfo.value.reason == "unknown flag: --no-such"
 
 
 async def test_config_file_permissions(tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ against rclone's local backend.
 
 import asyncio
 from asyncio.subprocess import DEVNULL, PIPE, Process
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 import contextlib
 import functools
 import json
@@ -19,6 +19,11 @@ from typing import Any
 _LOGGER = logging.getLogger(__name__)
 
 READ_CHUNK_SIZE = 64 * 1024
+
+# How long rclone may go without taking or producing data before it's
+# stopped. Generous because some backends buffer whole chunks (96 MiB on B2)
+# before reading more, which takes a while on a slow uplink.
+DEFAULT_STALL_TIMEOUT = 600
 
 # https://rclone.org/docs/#exit-code
 EXIT_DIRECTORY_NOT_FOUND = 3
@@ -51,6 +56,10 @@ class RcloneError(Exception):
 def last_log_line(stderr: str) -> str:
     """Return the last line rclone logged, without its timestamp and level."""
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    # A usage error is printed first, followed by the command's help text.
+    for line in lines:
+        if line.startswith("Error: "):
+            return line.removeprefix("Error: ")
     return _LOG_PREFIX.sub("", lines[-1]) if lines else ""
 
 
@@ -66,6 +75,8 @@ class Rclone:
         *,
         cache_dir: Path | None = None,
         on_config_change: Callable[[str], None] | None = None,
+        stall_timeout: float = DEFAULT_STALL_TIMEOUT,
+        extra_args: Sequence[str] = (),
     ) -> None:
         """Set up the wrapper. Call write_config before running anything."""
         self._binary = binary
@@ -74,6 +85,8 @@ class Rclone:
         self._root = root.rstrip("/")
         self._cache_dir = cache_dir
         self._on_config_change = on_config_change
+        self._stall_timeout = stall_timeout
+        self._extra_args = list(extra_args)
         self._config_text: str | None = None
 
     @property
@@ -180,16 +193,20 @@ class Rclone:
             try:
                 async for chunk in chunks:
                     proc.stdin.write(chunk)
-                    await proc.stdin.drain()
+                    async with self._progress_within("rcat"):
+                        await proc.stdin.drain()
                     sent += len(chunk)
                     if on_progress is not None:
                         on_progress(sent)
                 proc.stdin.close()
-                await proc.stdin.wait_closed()
+                async with self._progress_within("rcat"):
+                    await proc.stdin.wait_closed()
             except BrokenPipeError, ConnectionResetError:
                 # rclone stopped reading. Its exit status says why.
                 pass
-            returncode = await proc.wait()
+            # Backends that upload in chunks still have the last few to send.
+            async with self._progress_within("rcat"):
+                returncode = await proc.wait()
         except BaseException:
             await _stop(proc)
             stderr.cancel()
@@ -218,9 +235,15 @@ class Rclone:
         assert proc.stderr is not None
         stderr = asyncio.ensure_future(proc.stderr.read())
         try:
-            while chunk := await proc.stdout.read(READ_CHUNK_SIZE):
+            while True:
+                # Only waiting on rclone counts, not a slow reader.
+                async with self._progress_within("cat"):
+                    chunk = await proc.stdout.read(READ_CHUNK_SIZE)
+                if not chunk:
+                    break
                 yield chunk
-            returncode = await proc.wait()
+            async with self._progress_within("cat"):
+                returncode = await proc.wait()
         except BaseException:
             # Includes GeneratorExit when the reader stops early.
             await _stop(proc)
@@ -243,7 +266,25 @@ class Rclone:
         ]
         if self._cache_dir is not None:
             command += ["--cache-dir", str(self._cache_dir)]
-        return [*command, *args]
+        # Extra flags go after the subcommand, so a flag that wrongly expects
+        # a value can't swallow the subcommand.
+        return [*command, args[0], *self._extra_args, *args[1:]]
+
+    @contextlib.asynccontextmanager
+    async def _progress_within(self, command: str) -> AsyncIterator[None]:
+        """Raise RcloneError if the block takes longer than the stall timeout."""
+        deadline = asyncio.timeout(self._stall_timeout)
+        try:
+            async with deadline:
+                yield
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            raise RcloneError(
+                command,
+                None,
+                f"stopped after {self._stall_timeout:g} seconds without progress",
+            ) from None
 
     async def _run(self, *args: str, stdin: bytes | None = None) -> bytes:
         proc = await asyncio.create_subprocess_exec(
@@ -253,7 +294,8 @@ class Rclone:
             stderr=PIPE,
         )
         try:
-            stdout, stderr = await proc.communicate(stdin)
+            async with self._progress_within(args[0]):
+                stdout, stderr = await proc.communicate(stdin)
         except BaseException:
             await _stop(proc)
             raise
