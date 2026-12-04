@@ -10,10 +10,12 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.rclone_backup.const import (
+    CONF_EXTRA_FLAGS,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
     CONF_REMOTE,
+    CONF_STALL_TIMEOUT,
     DOMAIN,
     SECTION_ADVANCED,
 )
@@ -118,3 +120,60 @@ async def test_already_configured(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+
+
+async def configure_options(
+    hass: HomeAssistant, entry: MockConfigEntry, user_input: dict[str, Any]
+) -> dict[str, Any]:
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input
+    )
+
+
+async def test_options_applied(
+    hass: HomeAssistant, setup_entry: MockConfigEntry
+) -> None:
+    result = await configure_options(
+        hass, setup_entry, {CONF_EXTRA_FLAGS: "--bwlimit 50M", CONF_STALL_TIMEOUT: 5}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert setup_entry.options == {
+        CONF_EXTRA_FLAGS: "--bwlimit 50M",
+        CONF_STALL_TIMEOUT: 5,
+    }
+    # The entry was reloaded with the new settings.
+    rclone = setup_entry.runtime_data
+    assert rclone._extra_args == ["--bwlimit=50M"]
+    assert rclone._stall_timeout == 300
+    await rclone.list_files()
+
+
+@pytest.mark.parametrize(
+    ("flags", "errors", "detail"),
+    [
+        ("--config /tmp/x", {CONF_EXTRA_FLAGS: "flag_not_allowed"}, "--config"),
+        ("--bwlimit", {CONF_EXTRA_FLAGS: "flag_needs_value"}, "--bwlimit"),
+        ("--bwlimit fast", {"base": "cannot_connect"}, "bwlimit"),
+    ],
+)
+async def test_options_refused(
+    hass: HomeAssistant,
+    setup_entry: MockConfigEntry,
+    flags: str,
+    errors: dict[str, str],
+    detail: str,
+) -> None:
+    result = await configure_options(
+        hass, setup_entry, {CONF_EXTRA_FLAGS: flags, CONF_STALL_TIMEOUT: 10}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == errors
+    placeholders = result["description_placeholders"]
+    assert detail in placeholders["flag"] + placeholders["error"]
+    assert setup_entry.options == {}

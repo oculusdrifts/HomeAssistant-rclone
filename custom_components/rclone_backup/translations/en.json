@@ -38,5 +38,27 @@
         "title": "Add an rclone remote"
       }
     }
+  },
+  "options": {
+    "error": {
+      "cannot_connect": "rclone couldn't use the remote with these flags: {error}",
+      "flag_needs_value": "{flag} needs a value.",
+      "flag_not_allowed": "{flag} can't be set here. The README lists the flags that can.",
+      "invalid_flags": "The flags couldn't be read: {flag}",
+      "rclone_unavailable": "rclone isn't available: {error}"
+    },
+    "step": {
+      "init": {
+        "data": {
+          "extra_flags": "Extra rclone flags",
+          "stall_timeout": "Stop rclone after no progress for"
+        },
+        "data_description": {
+          "extra_flags": "For example --bwlimit 2M or --drime-chunk-size 16M. Only flags that tune transfers are accepted.",
+          "stall_timeout": "If rclone takes in or sends out no data for this long, it's stopped and the backup fails."
+        },
+        "title": "rclone options"
+      }
+    }
   }
 }

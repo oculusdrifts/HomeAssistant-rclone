@@ -51,6 +51,25 @@ the sections for every remote it uses and enter the name of the one to back up t
 
 Add the integration again for each remote or folder you want as a separate location.
 
+## Options
+
+Each location has options under **Settings → Devices & services → rclone Backup →
+Configure**:
+
+- **Extra rclone flags** for that location, such as `--bwlimit 2M` to cap upload
+  speed. rclone is run once with them before they're saved, so a value it can't
+  use is caught straight away. Only these are accepted:
+  - `--bwlimit`, `--tpslimit`, `--tpslimit-burst`, `--timeout`, `--contimeout`,
+    `--low-level-retries`, `--buffer-size`, `--max-connections`,
+    `--expect-continue-timeout`, `--bind`, `--user-agent` and `--disable-http2`
+  - backend flags ending in `-chunk-size`, `-upload-cutoff`, `-upload-concurrency`,
+    `-pacer-min-sleep` or `-hard-delete`, such as `--drime-chunk-size 16M`
+
+  Flags that would change which config, cache or log files rclone uses, or make
+  it run a command, are refused. Other backend settings can go in the config you
+  paste instead.
+- **Stop rclone after no progress for**: 10 minutes by default. See below.
+
 ## How it works
 
 - Each backup is two files in the folder you chose: the `.tar` archive and a
@@ -59,8 +78,8 @@ Add the integration again for each remote or folder you want as a separate locat
 - Uploads are streamed through `rclone rcat` with the exact size of the backup,
   so nothing is written to local disk first, even for providers that need the size
   before an upload starts.
-- If rclone takes in or sends out no data for 10 minutes, it's stopped and the
-  upload or download fails. A provider that hangs can't keep Home Assistant's
+- If rclone takes in or sends out no data for 10 minutes (or the time set in the
+  options), it's stopped and the upload or download fails. A provider that hangs can't keep Home Assistant's
   backup manager busy and block the backups after it.
 - The first time it's needed, the integration downloads rclone from rclone's GitHub
   releases, checks it against SHA-256 checksums pinned in the integration, and keeps

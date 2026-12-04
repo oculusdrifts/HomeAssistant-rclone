@@ -1,7 +1,9 @@
 """Store Home Assistant backups on any remote rclone supports."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import functools
+import logging
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -9,14 +11,20 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .binary import RcloneBinaryError, async_get_rclone_binary
 from .const import (
+    CONF_EXTRA_FLAGS,
     CONF_PATH,
     CONF_RCLONE_CONFIG,
     CONF_RCLONE_PATH,
     CONF_REMOTE,
+    CONF_STALL_TIMEOUT,
     DATA_BACKUP_AGENT_LISTENERS,
+    DEFAULT_STALL_MINUTES,
     working_dir,
 )
+from .flags import FlagError, parse_flags
 from .rclone import Rclone, RcloneError
+
+_LOGGER = logging.getLogger(__name__)
 
 type RcloneConfigEntry = ConfigEntry[Rclone]
 
@@ -28,6 +36,9 @@ def create_rclone(
     remote: str,
     path: str,
     on_config_change: Callable[[str], None] | None = None,
+    *,
+    stall_minutes: float = DEFAULT_STALL_MINUTES,
+    extra_args: Sequence[str] = (),
 ) -> Rclone:
     """Return an Rclone wrapper using a config file named after `name`."""
     base = working_dir(hass)
@@ -38,7 +49,19 @@ def create_rclone(
         path,
         cache_dir=base / "cache",
         on_config_change=on_config_change,
+        stall_timeout=stall_minutes * 60,
+        extra_args=extra_args,
     )
+
+
+def entry_flags(options: Mapping[str, Any]) -> list[str]:
+    """Return the extra rclone flags from an entry's options."""
+    try:
+        return parse_flags(options.get(CONF_EXTRA_FLAGS, ""))
+    except FlagError as err:
+        # Only possible if the allowed flags change between versions.
+        _LOGGER.warning("Ignoring extra rclone flags: %s", err)
+        return []
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bool:
@@ -61,6 +84,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RcloneConfigEntry) -> bo
         entry.data[CONF_REMOTE],
         entry.data[CONF_PATH],
         on_config_change=store_config,
+        stall_minutes=entry.options.get(CONF_STALL_TIMEOUT, DEFAULT_STALL_MINUTES),
+        extra_args=entry_flags(entry.options),
     )
     await hass.async_add_executor_job(
         rclone.write_config, entry.data[CONF_RCLONE_CONFIG]

@@ -14,9 +14,14 @@ CONF_REMOTE: Final = "remote"
 CONF_PATH: Final = "path"
 CONF_RCLONE_PATH: Final = "rclone_path"
 
+# Options
+CONF_EXTRA_FLAGS: Final = "extra_flags"
+CONF_STALL_TIMEOUT: Final = "stall_timeout"
+
 SECTION_ADVANCED: Final = "advanced"
 
 DEFAULT_PATH: Final = "HomeAssistant/Backups"
+DEFAULT_STALL_MINUTES: Final = 10
 
 DATA_BACKUP_AGENT_LISTENERS: HassKey[list[Callable[[], None]]] = HassKey(
     f"{DOMAIN}.backup_agent_listeners"
