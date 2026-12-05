@@ -40,6 +40,9 @@ still does the scheduling, encryption, retention and restoring.
    **Integration**.
 3. Install **rclone Backup** and restart Home Assistant.
 
+Or [open this repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=oculusdrifts&repository=HomeAssistant-rclone&category=integration)
+on your own Home Assistant, which does steps 1 and 2 for you.
+
 ### Manually
 
 Copy `custom_components/rclone_backup` into the `custom_components` folder of your
