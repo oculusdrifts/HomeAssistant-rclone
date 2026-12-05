@@ -1,6 +1,10 @@
 {
   "domain": "rclone_backup",
   "name": "rclone Backup",
+  "categories": [
+    "computers_network.cloud_developer_tools",
+    "computers_network.nas_servers"
+  ],
   "codeowners": ["@oculusdrifts"],
   "config_flow": true,
   "documentation": "https://github.com/oculusdrifts/HomeAssistant-rclone",
