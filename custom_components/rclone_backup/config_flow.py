@@ -258,7 +258,9 @@ GUIDED_SCHEMAS = {
                     options=list(TOKEN_BACKENDS), translation_key="token_provider"
                 )
             ),
-            vol.Required("token"): MULTILINE,
+            # It holds a refresh token. A password field drops the line breaks
+            # of a pasted `rclone authorize` output; read_token copes with that.
+            vol.Required("token"): PASSWORD,
             **FOLDER_AND_ADVANCED,
         }
     ),

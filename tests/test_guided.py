@@ -7,9 +7,10 @@ from unittest.mock import patch
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers.selector import TextSelectorType
 import pytest
 
-from custom_components.rclone_backup.config_flow import parse_remotes
+from custom_components.rclone_backup.config_flow import GUIDED_SCHEMAS, parse_remotes
 from custom_components.rclone_backup.const import (
     CONF_EXTRA_FLAGS,
     CONF_HOST_KEY,
@@ -80,9 +81,24 @@ async def test_to_config() -> None:
         to_config("r", {"type": "sftp", "host": "h\n[evil]"})
 
 
-@pytest.mark.parametrize("text", [TOKEN, AUTHORIZE_OUTPUT])
+# The last one is the whole output pasted into a password field, which
+# drops the line breaks.
+@pytest.mark.parametrize(
+    "text", [TOKEN, AUTHORIZE_OUTPUT, AUTHORIZE_OUTPUT.replace("\n", "")]
+)
 async def test_read_token(text: str) -> None:
     assert read_token(text) == TOKEN
+
+
+async def test_secrets_are_masked() -> None:
+    secrets = {"password", "api_key", "secret_access_key", "key_passphrase", "token"}
+    seen = set()
+    for schema in GUIDED_SCHEMAS.values():
+        for key, value in schema.schema.items():
+            if key.schema in secrets:
+                assert value.config["type"] == TextSelectorType.PASSWORD, key.schema
+                seen.add(key.schema)
+    assert seen == secrets
 
 
 @pytest.mark.parametrize("text", ["", "not json", "{broken", '{"no_access": 1}', "[1]"])
