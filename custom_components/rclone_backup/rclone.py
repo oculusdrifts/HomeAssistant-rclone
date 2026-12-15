@@ -76,6 +76,9 @@ _AUTH_FAILED = re.compile(
             r"expired_access_token",  # Dropbox
             r"InvalidAuthenticationToken",  # OneDrive
             r"InvalidAccessKeyId|SignatureDoesNotMatch",  # S3
+            # S3, and only for listing: a token that may not delete, say, is
+            # short of a permission but still works.
+            r"ListObjects(?:V2)?, .*AccessDenied",
             r"invalid api key",  # Filen
             r"unable to authenticate",  # SFTP
             r"log ?in failed|authentication failed|invalid credentials",
@@ -334,7 +337,15 @@ class Rclone:
 
     async def mkdir(self) -> None:
         """Create the backup folder if it doesn't exist."""
-        await self._run("mkdir", self.remote_path())
+        try:
+            await self._run("mkdir", self.remote_path())
+        except RcloneError as err:
+            if "is a file not a directory" not in err.reason:
+                raise
+            # rclone also says this when an S3 service refuses the
+            # credentials. Listing the folder gives the real reason.
+            await self.list_files()
+            raise
 
     async def bucket_exists(self, bucket: str) -> bool:
         """Return False if listing the top of the bucket says it doesn't exist."""

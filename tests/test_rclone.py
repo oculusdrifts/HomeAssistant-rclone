@@ -86,6 +86,20 @@ async def test_last_log_line(stderr: str, expected: str) -> None:
             True,
         ),
         ("ERROR : api error SignatureDoesNotMatch: The request signature", True),
+        (
+            "NOTICE: Failed to lsjson with 2 errors: last error was: error in "
+            "ListJSON: operation error S3: ListObjectsV2, https response error "
+            "StatusCode: 403, RequestID: , HostID: , api error AccessDenied: "
+            "Access Denied",
+            True,
+        ),
+        # The token works, it just isn't allowed to delete.
+        (
+            "ERROR : a.tar: Couldn't delete: operation error S3: DeleteObject, "
+            "https response error StatusCode: 403, api error AccessDenied: Access "
+            "Denied",
+            False,
+        ),
         ("ERROR : error listing: invalid_access_token/", True),
         (
             "CRITICAL: couldn't list files: pcloud error: Invalid 'access_token' "
@@ -421,6 +435,36 @@ OLD_TOKEN = token("2026-12-04T10:00:00.123456789Z", "r1")
 NEW_TOKEN = token("2026-12-04T11:00:00.987654321+01:00", "r2")
 OLD_CONFIG = f"[r]\ntype = box\ntoken = {OLD_TOKEN}\n"
 NEW_CONFIG = f"[r]\ntype = box\ntoken = {NEW_TOKEN}\n"
+
+
+async def test_mkdir_folder_is_a_file(rclone_binary: str, tmp_path: Path) -> None:
+    (tmp_path / "remote").write_bytes(b"x")
+    rclone = make_rclone(rclone_binary, tmp_path, str(tmp_path / "remote"))
+
+    with pytest.raises(RcloneError, match="is a file not a directory") as excinfo:
+        await rclone.mkdir()
+
+    assert not excinfo.value.auth_failed
+
+
+async def test_mkdir_s3_access_denied(tmp_path: Path) -> None:
+    # What rclone 1.76.1 prints when R2 answers every request with a 403.
+    rclone, _ = fake_rclone(
+        tmp_path,
+        """case "$*" in
+*lsjson*) echo "NOTICE: Failed to lsjson with 2 errors: last error was: error in \
+ListJSON: operation error S3: ListObjectsV2, https response error StatusCode: 403, \
+RequestID: , HostID: , api error AccessDenied: Access Denied" >&2 ;;
+*) echo 'CRITICAL: Failed to create file system for "r:x": is a file not a \
+directory' >&2 ;;
+esac
+exit 1""",
+    )
+
+    with pytest.raises(RcloneError, match="AccessDenied") as excinfo:
+        await rclone.mkdir()
+
+    assert excinfo.value.auth_failed
 
 
 async def test_short_commands_fail_fast(tmp_path: Path) -> None:

@@ -254,6 +254,10 @@ Install this integration and add the same remote first, then restore from it und
   exception for it and the server. SSH rate limits on the server itself
   (fail2ban, CSF, `ufw limit`) do the same. [Issue 15](https://github.com/oculusdrifts/HomeAssistant-rclone/issues/15)
   has the details.
+- **"AccessDenied" from S3 or Cloudflare R2.** The service won't let the key list
+  the folder, so Home Assistant asks for new credentials. The key may have expired
+  or been deleted, or it may not cover this bucket. Check that the bucket still
+  exists too.
 - **"knownhosts: key mismatch".** The SFTP server presented a host key other than
   the one set for the location, so nothing is sent to it and Home Assistant shows
   a repair. If the server's key has changed (after a reinstall, say), set the new

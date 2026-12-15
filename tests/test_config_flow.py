@@ -319,6 +319,48 @@ async def test_rejected_credentials_start_reauth(
     assert (webdav.root / "Backups").is_dir()
 
 
+async def test_rejected_s3_key_starts_reauth(
+    hass: HomeAssistant, s3_server: tuple[str, Path], rclone_binary: str
+) -> None:
+    # rclone mkdir only says the folder "is a file" here, whatever the reason.
+    endpoint, root = s3_server
+
+    def config(key: str) -> str:
+        return (
+            f"[s3]\ntype = s3\nprovider = Rclone\nendpoint = {endpoint}\n"
+            f"access_key_id = {key}\nsecret_access_key = GOODSECRET\n"
+        )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="s3:bucket/Backups",
+        data={
+            CONF_RCLONE_CONFIG: config("OLDKEY"),
+            CONF_REMOTE: "s3",
+            CONF_PATH: "bucket/Backups",
+            CONF_RCLONE_PATH: rclone_binary,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert "is a file" not in (entry.reason or "")
+    [flow] = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert flow["context"]["source"] == "reauth"
+
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {CONF_RCLONE_CONFIG: config("GOODKEY")}
+    )
+    await hass.async_block_till_done()
+
+    assert result["reason"] == "reauth_successful"
+    assert entry.state is ConfigEntryState.LOADED
+    assert (root / "bucket").is_dir()
+
+
 async def test_unreachable_remote_retries_without_reauth(
     hass: HomeAssistant, webdav: WebDav, rclone_binary: str
 ) -> None:
