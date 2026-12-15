@@ -112,10 +112,9 @@ Some things to know about the forms:
   checks that the bucket exists. That also applies to pasted S3 config that sets
   `no_check_bucket`.
 - **Filen** needs your account's API key as well as the password: run
-  `export-api-key` in the Filen CLI. In rclone 1.76.0, a Filen upload that retries
-  part of a file can store a corrupt copy and still report success
-  ([rclone#10440](https://github.com/rclone/rclone/issues/10440)), so don't make
-  Filen your only offsite copy until the integration pins a fixed rclone.
+  `export-api-key` in the Filen CLI. If you point the integration at your own
+  rclone, use 1.76.1 or later: 1.76.0 can store a corrupt copy when it retries
+  part of a Filen upload ([rclone#10440](https://github.com/rclone/rclone/issues/10440)).
 - Passwords are stored obscured, the same way `rclone config` stores them.
   Obscuring isn't encryption: anyone with the config can reverse it.
 

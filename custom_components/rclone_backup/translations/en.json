@@ -36,7 +36,7 @@
           "password": "Your Filen password.",
           "path": "Folder on the remote for backups. It's created if it doesn't exist."
         },
-        "description": "rclone {version} needs your account's API key as well as the password. Get it by running `export-api-key` in the Filen CLI.\n\nKnown problem: in rclone {version}, if a Filen upload has to retry part of a file, it can store a corrupt copy and still report success. Don't rely on Filen as your only offsite copy until the integration moves to a fixed rclone.",
+        "description": "rclone {version} needs your account's API key as well as the password. Get it by running `export-api-key` in the Filen CLI.\n\nIf you use your own rclone binary, it should be 1.76.1 or later. Version 1.76.0 can store a corrupt copy when it retries part of an upload.",
         "sections": {
           "advanced": {
             "data": {
