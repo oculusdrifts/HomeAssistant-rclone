@@ -101,6 +101,43 @@ async def test_secrets_are_masked() -> None:
     assert seen == secrets
 
 
+@pytest.mark.parametrize(
+    ("step", "secrets", "others"),
+    [
+        (
+            "sftp",
+            ["password", "private_key", "key_passphrase"],
+            {"host": "h", "username": "u"},
+        ),
+        ("webdav", ["password"], {"url": "https://h", "username": "u"}),
+        ("s3", ["secret_access_key"], {"access_key_id": "id"}),
+        ("filen", ["password", "api_key"], {"email": "u"}),
+        ("token", ["token"], {"provider": "box"}),
+        ("paste", [CONF_RCLONE_CONFIG], {CONF_REMOTE: "r"}),
+    ],
+)
+async def test_secrets_not_sent_back(
+    hass: HomeAssistant,
+    tmp_path: Path,
+    step: str,
+    secrets: list[str],
+    others: dict[str, str],
+) -> None:
+    others = {**others, CONF_PATH: "Backups"}
+    form = {**others, **dict.fromkeys(secrets, "[r]\ntype = local\n")}
+
+    result = await run_step(hass, step, form, str(tmp_path / "missing"))
+
+    assert result["errors"] == {"base": "rclone_unavailable"}
+    suggested = {
+        key.schema: key.description["suggested_value"]
+        for key in result["data_schema"].schema
+        if key.description
+    }
+    assert suggested.items() >= others.items()
+    assert not suggested.keys() & set(secrets)
+
+
 @pytest.mark.parametrize("text", ["", "not json", "{broken", '{"no_access": 1}', "[1]"])
 async def test_read_token_refused(text: str) -> None:
     with pytest.raises(GuidedError):

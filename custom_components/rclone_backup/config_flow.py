@@ -267,6 +267,23 @@ GUIDED_SCHEMAS = {
 }
 
 
+# A form that's shown again after an error comes back with these left empty.
+SECRETS = {
+    CONF_RCLONE_CONFIG,
+    "api_key",
+    "key_passphrase",
+    "password",
+    "private_key",
+    "secret_access_key",
+    "token",
+}
+
+
+def without_secrets(user_input: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the values from a form that can be sent back to it."""
+    return {k: v for k, v in (user_input or {}).items() if k not in SECRETS}
+
+
 def read_location(user_input: dict[str, Any]) -> tuple[str, str, str, str]:
     """Return the config text, remote, folder and rclone path from a form."""
     text = user_input.get(CONF_RCLONE_CONFIG, "").strip()
@@ -323,7 +340,9 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="paste",
-            data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, user_input),
+            data_schema=self.add_suggested_values_to_schema(
+                USER_SCHEMA, without_secrets(user_input)
+            ),
             errors=errors,
             description_placeholders=placeholders,
         )
@@ -392,16 +411,10 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                     return result
                 errors["base"], placeholders["error"] = result
 
-        # Secrets typed into the form aren't sent back to it.
-        suggested = {
-            key: value
-            for key, value in (user_input or {}).items()
-            if key not in ("password", "secret_access_key", "api_key", "key_passphrase")
-        }
         return self.async_show_form(
             step_id=kind,
             data_schema=self.add_suggested_values_to_schema(
-                GUIDED_SCHEMAS[kind], suggested
+                GUIDED_SCHEMAS[kind], without_secrets(user_input)
             ),
             errors=errors,
             description_placeholders=placeholders,
@@ -515,8 +528,7 @@ class RcloneConfigFlow(ConfigFlow, domain=DOMAIN):
                         title=f"{remote}:{path}",
                         data=location_data(result, remote, path, rclone_path),
                     )
-            # The config text isn't shown again.
-            user_input = {**user_input, CONF_RCLONE_CONFIG: ""}
+            user_input = without_secrets(user_input)
         else:
             user_input = {
                 CONF_REMOTE: entry.data[CONF_REMOTE],
