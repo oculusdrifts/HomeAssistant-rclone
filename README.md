@@ -33,15 +33,14 @@ still does the scheduling, encryption, retention and restoring.
 
 ## Installation
 
-### HACS
+### HACS or the Marketplace
 
-1. In HACS, open the menu and choose **Custom repositories**.
-2. Add `https://github.com/oculusdrifts/HomeAssistant-rclone` with the type
-   **Integration**.
-3. Install **rclone Backup** and restart Home Assistant.
+Home Assistant 2026.11 and later has the Marketplace built in, under
+**Settings → Marketplace**. Earlier versions need [HACS](https://hacs.xyz).
 
-Or [open this repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=oculusdrifts&repository=HomeAssistant-rclone&category=integration)
-on your own Home Assistant, which does steps 1 and 2 for you.
+1. Search for **rclone Backup** there and install it, or
+   [open it on your own Home Assistant](https://my.home-assistant.io/redirect/hacs_repository/?owner=oculusdrifts&repository=HomeAssistant-rclone&category=integration).
+2. Restart Home Assistant.
 
 ### Manually
 
@@ -235,7 +234,7 @@ Install this integration and add the same remote first, then restore from it und
    `/config/.cache/rclone_backup`.
 3. If you made a token, app password or access key just for Home Assistant,
    revoke it at the provider.
-4. Uninstall **rclone Backup** in HACS, or delete
+4. Uninstall **rclone Backup** in HACS or the Marketplace, or delete
    `custom_components/rclone_backup`, and restart Home Assistant.
 
 ## Troubleshooting
